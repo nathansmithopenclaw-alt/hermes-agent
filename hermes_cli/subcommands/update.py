@@ -67,4 +67,44 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         default=False,
         help="Windows: proceed with the update even when another hermes.exe is detected. The concurrent process will likely cause WinError 32 warnings and may leave a reboot-deferred .exe replacement.",
     )
+    # --- Smith Crafts local-patch protection flags -----------------------
+    update_parser.add_argument(
+        "--preserve-local",
+        action="store_true",
+        default=False,
+        help="Update a protected local branch instead of resetting to origin/main.",
+    )
+    update_parser.add_argument(
+        "--local-branch",
+        default=None,
+        help="Protected local branch for --preserve-local (defaults to manifest protected_branch).",
+    )
+    update_parser.add_argument(
+        "--upstream-branch",
+        default=None,
+        help="Upstream ref for --preserve-local (defaults to manifest upstream_branch or origin/main).",
+    )
+    update_parser.add_argument(
+        "--update-strategy",
+        choices=("rebase", "merge"),
+        default=None,
+        help="How --preserve-local applies upstream onto the protected branch.",
+    )
+    update_parser.add_argument(
+        "--update-protection-manifest",
+        default=None,
+        help="Path to update-protection.yaml or local-patches.yaml.",
+    )
+    update_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview the protected update commands; intended for --preserve-local.",
+    )
+    update_parser.add_argument(
+        "--force-destructive-update",
+        action="store_true",
+        default=False,
+        help="Allow the legacy raw update reset path even when local protection would refuse it.",
+    )
     update_parser.set_defaults(func=cmd_update)

@@ -8442,6 +8442,58 @@ def _discard_lockfile_churn(git_cmd, repo_root):
         pass
 
 
+def _load_update_protection_manifest_for_update(args):
+    from hermes_cli.update_protection import UpdateProtectionError, load_manifest
+
+    manifest_path = getattr(args, "update_protection_manifest", None)
+    try:
+        return load_manifest(manifest_path)
+    except UpdateProtectionError as exc:
+        print(f"✗ Update protection manifest error: {exc}")
+        sys.exit(1)
+
+
+def _print_update_protection_refusal(reasons: list[str]) -> None:
+    print("✗ Refusing raw update because local update protection is active.")
+    for reason in reasons:
+        print(f"  - {reason}")
+    print()
+    print("Use one of:")
+    print("  hermes update --preserve-local")
+    print("  hermes update --preserve-local --dry-run")
+    print("  hermes update --force-destructive-update")
+
+
+def _print_protected_update_dry_run(result) -> None:
+    print("→ Protected update dry run:")
+    for cmd in result.commands:
+        if cmd == ("manifest-checks",):
+            print("  run manifest checks")
+        else:
+            print(f"  {' '.join(cmd)}")
+    print("No files were changed.")
+
+
+def _print_protected_update_summary(result) -> None:
+    print(
+        f"  ✓ Protected branch '{result.branch}' updated with {result.strategy} against {result.upstream}"
+    )
+    if result.checks:
+        print(f"  ✓ Manifest checks passed ({len(result.checks)})")
+
+
+def _manifest_for_protected_update(args, existing_manifest):
+    from hermes_cli.update_protection import LocalPatchManifest
+
+    if existing_manifest is not None:
+        return existing_manifest
+    return LocalPatchManifest(
+        protected_branch=getattr(args, "local_branch", None),
+        upstream_branch=getattr(args, "upstream_branch", None) or "origin/main",
+        strategy=getattr(args, "update_strategy", None) or "rebase",
+    )
+
+
 def cmd_update(args):
     """Update Hermes Agent to the latest version.
 
@@ -8603,6 +8655,42 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 print(_format_concurrent_instances_message(concurrent, scripts_dir))
                 sys.exit(2)
 
+    if bool(getattr(args, "dry_run", False)):
+        if not bool(getattr(args, "preserve_local", False)):
+            print("✗ --dry-run is only supported with --preserve-local.")
+            sys.exit(1)
+
+        from hermes_cli.update_protection import (
+            UpdateProtectionError,
+            run_protected_update,
+        )
+
+        git_cmd = ["git"]
+        if sys.platform == "win32":
+            git_cmd = ["git", "-c", "windows.appendAtomically=false"]
+
+        protection_manifest = _manifest_for_protected_update(
+            args,
+            _load_update_protection_manifest_for_update(args),
+        )
+        try:
+            protected_result = run_protected_update(
+                protection_manifest,
+                PROJECT_ROOT,
+                git_cmd=git_cmd,
+                branch=getattr(args, "local_branch", None),
+                upstream=getattr(args, "upstream_branch", None),
+                strategy=getattr(args, "update_strategy", None),
+                dry_run=True,
+                fetch=False,
+                python_executable=sys.executable,
+            )
+        except UpdateProtectionError as exc:
+            print(f"✗ Protected update failed: {exc}")
+            sys.exit(1)
+        _print_protected_update_dry_run(protected_result)
+        return
+
     # Pre-update backup — runs before any git/file mutation so users can
     # always roll back to the exact state they had before this update.
     _run_pre_update_backup(args)
@@ -8727,6 +8815,73 @@ def _cmd_update_impl(args, gateway_mode: bool):
             check=True,
         )
         current_branch = result.stdout.strip()
+
+        # --- Smith Crafts local-patch protection gate -------------------
+        # Decide protected vs. raw update BEFORE touching the tree. The
+        # protected path runs a self-contained rebase-with-manifest-checks
+        # and returns; the raw path may be refused outright when local
+        # protection is active, otherwise it falls through to the normal
+        # (upstream) update flow below.
+        protection_manifest = _load_update_protection_manifest_for_update(args)
+        protected_update_requested = bool(getattr(args, "preserve_local", False))
+
+        if protected_update_requested:
+            from hermes_cli.update_protection import (
+                UpdateProtectionError,
+                run_protected_update,
+            )
+
+            protection_manifest = _manifest_for_protected_update(
+                args,
+                protection_manifest,
+            )
+
+            try:
+                protected_result = run_protected_update(
+                    protection_manifest,
+                    PROJECT_ROOT,
+                    git_cmd=git_cmd,
+                    branch=getattr(args, "local_branch", None),
+                    upstream=getattr(args, "upstream_branch", None),
+                    strategy=getattr(args, "update_strategy", None),
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                    fetch=False,
+                    python_executable=sys.executable,
+                )
+            except UpdateProtectionError as exc:
+                print(f"✗ Protected update failed: {exc}")
+                sys.exit(1)
+
+            if protected_result.dry_run:
+                _print_protected_update_dry_run(protected_result)
+                return
+
+            _print_protected_update_summary(protected_result)
+            # Protected update fully handled the checkout/rebase/checks.
+            return
+
+        # Raw (non-protected) path: refuse the destructive update if local
+        # protection is configured, unless the user forced it.
+        from hermes_cli.update_protection import (
+            inspect_git_state,
+            should_block_destructive_update,
+        )
+
+        if protection_manifest is not None:
+            state = inspect_git_state(
+                PROJECT_ROOT,
+                git_cmd=git_cmd,
+                upstream=protection_manifest.upstream_branch,
+            )
+            blocked, reasons = should_block_destructive_update(
+                protection_manifest,
+                state,
+                force=bool(getattr(args, "force_destructive_update", False)),
+            )
+            if blocked:
+                _print_update_protection_refusal(reasons)
+                sys.exit(1)
+        # --- end Smith Crafts protection gate ---------------------------
 
         # If user is on a different branch than the update target, switch
         # to the target. When the target is "main" this is the historical
@@ -8856,6 +9011,23 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 text=True,
             )
             if pull_result.returncode != 0:
+                # Smith Crafts: before a destructive reset, re-check local
+                # patch protection so a diverged-history reset can't silently
+                # blow away protected local commits (unless --force-destructive).
+                reset_state = inspect_git_state(
+                    PROJECT_ROOT,
+                    git_cmd=git_cmd,
+                    upstream=f"origin/{branch}",
+                )
+                blocked, reasons = should_block_destructive_update(
+                    None,
+                    reset_state,
+                    force=bool(getattr(args, "force_destructive_update", False)),
+                )
+                if blocked:
+                    _print_update_protection_refusal(reasons)
+                    sys.exit(1)
+
                 # ff-only failed — local and remote have diverged (e.g. upstream
                 # force-pushed or rebase).  Since local changes are already
                 # stashed, reset to match the remote exactly.

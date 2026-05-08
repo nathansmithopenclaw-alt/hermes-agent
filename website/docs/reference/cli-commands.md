@@ -84,7 +84,7 @@ hermes [global-options] <command> [subcommand/options]
 | `hermes profile` | Manage profiles — multiple isolated Hermes instances. |
 | `hermes completion` | Print shell completion scripts (bash/zsh/fish). |
 | `hermes version` | Show version information. |
-| `hermes update` | Pull latest code and reinstall dependencies (git installs), or check PyPI and `pip install --upgrade` (pip installs). `--check` previews without installing; `--backup` takes a pre-pull `HERMES_HOME` snapshot. |
+| `hermes update` | Pull latest code and reinstall dependencies (git installs), or check PyPI and `pip install --upgrade` (pip installs). `--check` previews without installing; `--backup` takes a pre-pull `HERMES_HOME` snapshot; `--preserve-local` updates a protected local branch. |
 | `hermes uninstall` | Remove Hermes from the system. |
 
 ## `hermes chat`
@@ -1454,7 +1454,7 @@ hermes completion fish > ~/.config/fish/completions/hermes.fish
 ## `hermes update`
 
 ```bash
-hermes update [--gateway] [--check] [--no-backup] [--backup] [--yes]
+hermes update [--gateway] [--check] [--no-backup] [--backup] [--yes] [--preserve-local] [--dry-run] [--force-destructive-update]
 ```
 
 Pulls the latest `hermes-agent` code and reinstalls dependencies in your venv, then re-runs the post-install hooks (MCP servers, skills sync, completion install). Safe to run on a live install.
@@ -1470,6 +1470,13 @@ Pulls the latest `hermes-agent` code and reinstalls dependencies in your venv, t
 | `--no-backup` | Skip the pre-update backup for this run, even if `updates.pre_update_backup` is enabled in `config.yaml`. |
 | `--backup` | Create a labeled pre-update snapshot of `HERMES_HOME` (config, auth, sessions, skills, pairing data) before pulling. Default is **off** — the previous always-backup behavior was adding minutes to every update on large homes. Flip it on permanently via `updates.pre_update_backup: true` in `config.yaml`. |
 | `--yes`, `-y` | Assume yes for interactive prompts such as config migration and stash restore. API-key entry is skipped; run `hermes config migrate` separately for those. |
+| `--preserve-local` | Use `~/.hermes/update-protection.yaml` or `~/.hermes/local-patches.yaml` to update a protected local branch instead of resetting to upstream `main`. |
+| `--local-branch <branch>` | Protected branch override for `--preserve-local`; defaults to the manifest `protected_branch`. |
+| `--upstream-branch <ref>` | Upstream ref override for `--preserve-local`; defaults to the manifest `upstream_branch` or `origin/main`. |
+| `--update-strategy rebase\|merge` | Apply upstream with `git rebase` or `git merge --no-edit`; defaults to the manifest strategy or `rebase`. |
+| `--update-protection-manifest <path>` | Load a specific update-protection manifest instead of the default files under `HERMES_HOME`. |
+| `--dry-run` | Preview the protected update command sequence. Only supported with `--preserve-local`. |
+| `--force-destructive-update` | Bypass the protection guard and allow the legacy reset path to discard local source history. |
 
 Additional behavior:
 
@@ -1477,6 +1484,7 @@ Additional behavior:
 - **Local source changes.** For git installs, dirty tracked files and untracked files are auto-stashed before branch checkout or pull (`git stash push --include-untracked`). Interactive terminal updates ask before restoring the stash. Non-interactive updates restore it by default; set `updates.non_interactive_local_changes: discard` only on managed installs where local source edits should be thrown away after a successful pull. If stash restore conflicts or the pull fails, the stash is left in place for manual recovery.
 - **npm lockfile churn.** Before stashing or switching branches, Hermes makes a best-effort cleanup of tracked `package-lock.json` diffs produced by npm install/build steps. Commit or manually stash intentional lockfile edits before running `hermes update`.
 - **Pairing data snapshot.** Even when `--backup` is off, `hermes update` takes a lightweight snapshot of `~/.hermes/pairing/` and the Feishu comment rules before `git pull`. You can roll it back with `hermes backup restore --state pre-update` if a pull rewrites a file you were editing.
+- **Local patch guard.** If an update-protection manifest is active, or if a raw update would need to discard local commits, Hermes refuses the destructive reset path and asks you to use `--preserve-local` or explicitly force the reset.
 - **Legacy `hermes.service` warning.** If Hermes detects a pre-rename `hermes.service` systemd unit (instead of the current `hermes-gateway.service`), it prints a one-time migration hint so you can avoid flap-loop issues.
 - **Exit codes.** `0` on success, `1` on pull/install/post-install errors, `2` on unexpected working-tree changes that block `git pull`.
 

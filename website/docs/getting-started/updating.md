@@ -81,6 +81,48 @@ In the desktop app this is **Settings → Advanced → In-App Update Local Chang
 
 Want to know if an update is available before pulling? Run `hermes update --check` — for git installs it fetches and compares commits against `origin/main`; for pip installs it queries PyPI for the latest release. No files are modified, no gateway is restarted. Useful in scripts and cron jobs that gate on "is there an update".
 
+### Protecting local patches
+
+Raw `hermes update` is designed for normal installs that track upstream `main`.
+If your checkout intentionally carries local commits or local features, put
+those requirements in `~/.hermes/update-protection.yaml` and update with:
+
+```bash
+hermes update --preserve-local
+```
+
+The protected workflow fetches upstream, checks out the configured local branch,
+rebases or merges upstream onto it, then runs the manifest checks before the
+normal dependency install and gateway restart steps continue. Preview the git
+steps without changing files:
+
+```bash
+hermes update --preserve-local --dry-run
+```
+
+Example manifest:
+
+```yaml
+protected_branch: smith-crafts/live
+upstream_branch: origin/main
+strategy: rebase
+required_files:
+  - hermes_cli/continuity.py
+required_imports:
+  - hermes_cli.continuity
+required_commands:
+  - handoff
+  - fresh
+  - continue
+required_tests:
+  - tests/cli/test_continuity.py
+```
+
+If a manifest is active, or if a raw update would need to discard local commits,
+Hermes refuses the destructive reset path and points you at
+`--preserve-local`. `--force-destructive-update` keeps the legacy behavior for
+cases where you explicitly want to throw away local source changes.
+
 ### Full pre-update backup: `--backup`
 
 For high-value profiles (production gateways, shared team installs) you can opt into a full pre-pull backup of `HERMES_HOME` (config, auth, sessions, skills, pairing):
@@ -229,6 +271,24 @@ uv pip install -e ".[all]"
 :::warning
 Rolling back may cause config incompatibilities if new options were added. Run `hermes config check` after rolling back and remove any unrecognized options from `config.yaml` if you encounter errors.
 :::
+
+### Recovering local patches after an accidental reset
+
+If a previous raw update reset a local branch back to upstream, inspect the
+pre-update snapshot and git history before deploying again:
+
+```bash
+hermes backup list
+cd /path/to/hermes-agent
+git reflog --date=iso
+git branch --contains <local-commit>
+```
+
+Once you have identified the local patch commits, recreate or check out the
+protected branch, add an update-protection manifest, and run
+`hermes update --preserve-local --dry-run` before the real protected update.
+The manifest verifies future updates; it does not automatically restore files
+that were already removed by an earlier reset.
 
 ### Note for Nix users
 
