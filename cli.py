@@ -6185,6 +6185,29 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             },
         )
 
+    def _update_rolling_continuity(self, *, user_message: str, result: Dict[str, Any] | None = None) -> None:
+        cfg = self._continuity_config()
+        if not cfg.get("enabled", True):
+            return
+        try:
+            from hermes_cli.continuity import update_rolling_state
+
+            update_rolling_state(
+                session_id=getattr(self, "session_id", None),
+                cwd=os.getcwd(),
+                agent="Hermes",
+                user_message=user_message,
+                result=result,
+                conversation_history=getattr(self, "conversation_history", None) or [],
+                config=cfg,
+                tool_mcp_state={
+                    "mcp_servers_visible": [],
+                    "tool_count": len(getattr(getattr(self, "agent", None), "tools", []) or []),
+                },
+            )
+        except Exception as exc:
+            logger.warning("Rolling continuity update skipped: %s", exc)
+
     def _handle_continuity_handoff_command(self, cmd_original: str) -> None:
         objective = ""
         parts = cmd_original.split(maxsplit=1)
@@ -11530,6 +11553,8 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 if self._voice_continuous:
                     self._voice_continuous = False
                     _cprint(f"\n{_DIM}Continuous voice mode stopped due to error.{_RST}")
+
+            self._update_rolling_continuity(user_message=message, result=result)
 
             # Handle interrupt - check if we were interrupted
             pending_message = None
