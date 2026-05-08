@@ -1320,6 +1320,16 @@ DEFAULT_CONFIG = {
         "auto_subscribe_on_create": True,
     },
 
+    "continuity": {
+        "enabled": True,
+        "auto_handoff_on_new": False,
+        "auto_rehydrate_on_start": True,
+        "max_capsule_chars": 12000,
+        "include_recent_messages": False,
+        "project_paths": [],
+        "project_boot": {},
+    },
+
     # Anthropic prompt caching (Claude via OpenRouter or native Anthropic API).
     # cache_ttl must be "5m" or "1h" (Anthropic-supported tiers); other values are ignored.
     "prompt_caching": {
@@ -4378,7 +4388,7 @@ def check_config_version() -> Tuple[int, int]:
 _KNOWN_ROOT_KEYS = {
     "_config_version", "model", "providers", "fallback_model",
     "fallback_providers", "credential_pool_strategies", "toolsets",
-    "agent", "terminal", "display", "compression", "delegation",
+    "agent", "terminal", "display", "compression", "continuity", "delegation",
     "auxiliary", "custom_providers", "context", "memory", "gateway",
     "sessions", "streaming", "updates", "mcp_servers",
 }

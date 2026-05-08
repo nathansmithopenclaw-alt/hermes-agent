@@ -499,12 +499,14 @@ class CLICommandsMixin:
 
         parts = cmd_original.split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
-            _cprint("  Usage: /handoff <platform>")
-            _cprint("  Hands the current session off to that platform's home channel.")
-            _cprint("  The CLI session ends here; resume it later with /resume.")
+            # Smith Crafts local extension: bare /handoff writes a continuity
+            # capsule. Upstream /handoff <platform> still transfers the session
+            # to a configured gateway platform.
+            self._handle_continuity_handoff_command(cmd_original)
             return True
 
-        platform_name = parts[1].strip().lower()
+        handoff_arg = parts[1].strip()
+        platform_name = handoff_arg.split()[0].lower()
 
         # Validate platform name + home channel via the live gateway config.
         try:
@@ -516,7 +518,9 @@ class CLICommandsMixin:
         try:
             platform = Platform(platform_name)
         except (ValueError, KeyError):
-            _cprint(f"  Unknown platform '{platform_name}'.")
+            # Not a gateway platform: treat the rest of the command as a
+            # continuity objective for the local /new --continue workflow.
+            self._handle_continuity_handoff_command(cmd_original)
             return True
 
         try:

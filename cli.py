@@ -37,6 +37,7 @@ import tempfile
 import time
 import uuid
 import textwrap
+import shlex
 from collections import deque
 from urllib.parse import unquote, urlparse
 from contextlib import contextmanager
@@ -416,6 +417,15 @@ def load_cli_config() -> Dict[str, Any]:
         "compression": {
             "enabled": True,      # Auto-compress when approaching context limit
             "threshold": 0.50,    # Compress at 50% of model's context limit
+        },
+        "continuity": {
+            "enabled": True,
+            "auto_handoff_on_new": False,
+            "auto_rehydrate_on_start": True,
+            "max_capsule_chars": 12000,
+            "include_recent_messages": False,
+            "project_paths": [],
+            "project_boot": {},
         },
         "agent": {
             "max_turns": 90,  # Default max tool-calling iterations (shared with subagents)
@@ -3538,6 +3548,8 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         self.conversation_history: List[Dict[str, Any]] = []
         self.session_start = datetime.now()
         self._resumed = False
+        self._pending_continuity_note: Optional[str] = None
+        self._startup_continuity_capsule: Optional[Dict[str, Any]] = None
         # Per-prompt elapsed timer — started at the beginning of each chat turn,
         # frozen when the agent thread completes, displayed in the status bar.
         self._prompt_start_time: Optional[float] = None  # time.time() when turn started
@@ -3598,6 +3610,9 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             timestamp_str = self.session_start.strftime("%Y%m%d_%H%M%S")
             short_uuid = uuid.uuid4().hex[:6]
             self.session_id = f"{timestamp_str}_{short_uuid}"
+
+        if not self._resumed:
+            self._maybe_load_startup_continuity()
         
         # History file for persistent input recall across sessions
         self._history_file = _hermes_home / ".hermes_history"
@@ -6136,6 +6151,158 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             )
             return False
 
+    def _continuity_config(self) -> Dict[str, Any]:
+        try:
+            from hermes_cli.continuity import merge_config
+            return merge_config((CLI_CONFIG or {}).get("continuity", {}))
+        except Exception:
+            return {"enabled": False}
+
+    def _continuity_display_path(self, path: Path) -> str:
+        try:
+            home = get_hermes_home()
+            rel = path.relative_to(home)
+            return f"{display_hermes_home()}/{rel}"
+        except Exception:
+            return str(path)
+
+    def _write_continuity_handoff(self, objective: str | None = None):
+        from hermes_cli.continuity import write_handoff
+
+        cfg = self._continuity_config()
+        if not cfg.get("enabled", True):
+            raise RuntimeError("continuity is disabled in config.yaml")
+        return write_handoff(
+            session_id=getattr(self, "session_id", None),
+            cwd=os.getcwd(),
+            agent="Hermes",
+            objective=objective,
+            conversation_history=getattr(self, "conversation_history", None) or [],
+            config=cfg,
+            tool_mcp_state={
+                "mcp_servers_visible": [],
+                "tool_count": len(getattr(getattr(self, "agent", None), "tools", []) or []),
+            },
+        )
+
+    def _handle_continuity_handoff_command(self, cmd_original: str) -> None:
+        objective = ""
+        parts = cmd_original.split(maxsplit=1)
+        if len(parts) > 1:
+            objective = parts[1].strip()
+        try:
+            result = self._write_continuity_handoff(objective or None)
+        except Exception as exc:
+            _cprint(f"  Continuity handoff failed: {exc}")
+            return
+
+        _cprint("  Continuity handoff written:")
+        _cprint(f"    Markdown: {self._continuity_display_path(result.latest_md)}")
+        _cprint(f"    JSON:     {self._continuity_display_path(result.latest_json)}")
+        _cprint(f"    Archive:  {self._continuity_display_path(result.archive_json)}")
+
+    def _apply_continuity_capsule(self, capsule: Dict[str, Any], *, source: str) -> None:
+        from hermes_cli.continuity import build_rehydrate_note
+
+        cfg = self._continuity_config()
+        note = build_rehydrate_note(
+            capsule,
+            max_chars=min(4000, int(cfg.get("max_capsule_chars") or 12000)),
+        )
+        self._pending_continuity_note = note
+        self._startup_continuity_capsule = capsule if source == "startup" else None
+
+    def _print_continuity_loaded(self, capsule: Dict[str, Any], *, startup: bool = False) -> None:
+        session_id = str(capsule.get("session_id") or "unknown")
+        objective = str(capsule.get("objective") or "").strip()
+        _cprint(f"  Continuity context loaded from session {session_id}.")
+        if objective:
+            _cprint(f"  Next turn will receive: {objective[:240]}{'...' if len(objective) > 240 else ''}")
+        elif startup:
+            _cprint("  Next turn will receive the latest handoff summary.")
+
+    def _maybe_load_startup_continuity(self) -> None:
+        cfg = self._continuity_config()
+        if not cfg.get("enabled", True) or not cfg.get("auto_rehydrate_on_start", True):
+            return
+        try:
+            from hermes_cli.continuity import consume_pending_rehydrate
+            capsule = consume_pending_rehydrate()
+        except Exception as exc:
+            logger.warning("Continuity rehydrate skipped: %s", exc)
+            return
+        if not capsule:
+            return
+        try:
+            self._apply_continuity_capsule(capsule, source="startup")
+        except Exception as exc:
+            logger.warning("Continuity rehydrate note failed: %s", exc)
+
+    def _handle_continue_command(self, cmd_original: str) -> None:
+        cfg = self._continuity_config()
+        if not cfg.get("enabled", True):
+            _cprint("  Continuity is disabled in config.yaml.")
+            return
+        try:
+            from hermes_cli.continuity import consume_pending_rehydrate, load_latest
+            capsule = consume_pending_rehydrate() or load_latest()
+        except Exception as exc:
+            _cprint(f"  Continuity load failed: {exc}")
+            return
+        if not capsule:
+            _cprint("  No continuity handoff found.")
+            return
+        self._apply_continuity_capsule(capsule, source="manual")
+        self._print_continuity_loaded(capsule)
+
+    def _handle_new_command(self, cmd_original: str, *, force_continue: bool = False) -> None:
+        args_text = cmd_original.split(maxsplit=1)[1].strip() if len(cmd_original.split(maxsplit=1)) > 1 else ""
+        try:
+            args = shlex.split(args_text)
+        except ValueError:
+            args = args_text.split()
+
+        continue_mode = force_continue
+        title_parts: list[str] = []
+        for arg in args:
+            if arg in {"--continue", "-c"}:
+                continue_mode = True
+            else:
+                title_parts.append(arg)
+        cfg = self._continuity_config()
+        if cfg.get("auto_handoff_on_new", False):
+            continue_mode = True
+        title = " ".join(title_parts).strip() or None
+
+        continuity_result = None
+        pending_marker = None
+        if continue_mode:
+            try:
+                from hermes_cli.continuity import write_pending_rehydrate
+                continuity_result = self._write_continuity_handoff()
+                pending_marker = write_pending_rehydrate(continuity_result)
+                _cprint(
+                    "  Continuity handoff prepared: "
+                    f"{self._continuity_display_path(continuity_result.latest_md)}"
+                )
+                _cprint(f"  Pending rehydrate marker: {self._continuity_display_path(pending_marker)}")
+            except Exception as exc:
+                _cprint(f"  Continuity handoff failed before /new: {exc}")
+                _cprint("  Continuing with fresh session reset.")
+
+        self.new_session(title=title)
+        if continuity_result is not None:
+            try:
+                self._apply_continuity_capsule(continuity_result.capsule, source="manual")
+                if pending_marker is not None:
+                    try:
+                        pending_marker.unlink()
+                    except OSError:
+                        pass
+                self._print_continuity_loaded(continuity_result.capsule)
+            except Exception as exc:
+                logger.warning("Continuity rehydrate after /new failed: %s", exc)
+
     def new_session(self, silent=False, title=None):
         """Start a fresh session with a new session ID and cleared agent state."""
         if self.agent and self.conversation_history:
@@ -7641,11 +7808,10 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             if not self._handle_handoff_command(cmd_original):
                 return False
         elif canonical == "new":
-            # Strip inline-skip tokens (now/--yes/-y) before deriving the title
-            # so "/new now My Session" yields title="My Session" instead of
-            # title="now My Session". See _split_destructive_skip.
-            _new_args, _ = self._split_destructive_skip(cmd_original)
-            title = _new_args.strip() or None
+            # Upstream destructive-confirmation guard. After confirmation we
+            # route through the Smith Crafts continuity-aware handler so
+            # ``/new --continue`` and ``continuity.auto_handoff_on_new`` are
+            # honored (it strips the skip tokens / title itself).
             if self._confirm_destructive_slash(
                 "new",
                 "This starts a fresh session.\n"
@@ -7653,7 +7819,27 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 cmd_original=cmd_original,
             ) is None:
                 return True  # confirmation cancelled — command handled, keep REPL alive
-            self.new_session(title=title)
+            # Strip inline-skip tokens (now/--yes/-y) before deriving the title,
+            # then route through the continuity-aware handler (it re-parses the
+            # remaining args for --continue / title). Synthesize a "/new ..."
+            # string because _handle_new_command discards the leading word.
+            _new_args, _ = self._split_destructive_skip(cmd_original)
+            self._handle_new_command(f"/new {_new_args}".rstrip())
+        elif canonical == "fresh":
+            # /fresh = /new with an automatic continuity handoff. Same
+            # destructive-confirmation gate as /new.
+            if self._confirm_destructive_slash(
+                "fresh",
+                "This starts a fresh session with a continuity handoff.\n"
+                "The current conversation history will be discarded.",
+                cmd_original=cmd_original,
+            ) is None:
+                return True  # confirmation cancelled — command handled, keep REPL alive
+            _fresh_args, _ = self._split_destructive_skip(cmd_original)
+            self._handle_new_command(f"/fresh {_fresh_args}".rstrip(), force_continue=True)
+        elif canonical == "continue":
+            # Non-destructive: load the latest handoff into the next turn.
+            self._handle_continue_command(cmd_original)
         elif canonical == "resume":
             self._handle_resume_command(cmd_original)
         elif canonical == "sessions":
@@ -11118,6 +11304,10 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 if _srn:
                     agent_message = _prepend_note_to_message(agent_message, _srn)
                     self._pending_skills_reload_note = None
+                _crn = getattr(self, '_pending_continuity_note', None)
+                if _crn:
+                    agent_message = _crn + "\n\n" + agent_message
+                    self._pending_continuity_note = None
                 try:
                     result = self.agent.run_conversation(
                         user_message=agent_message,
@@ -11864,6 +12054,9 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             prewarm_picker_cache_async()
         except Exception:
             pass
+
+        if self._startup_continuity_capsule:
+            self._print_continuity_loaded(self._startup_continuity_capsule, startup=True)
 
         # Redaction opt-out warning (#17691): ON by default, loud when off.
         # The redactor snapshots its state at import time so any toggle now
