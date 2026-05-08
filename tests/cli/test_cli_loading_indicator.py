@@ -70,3 +70,47 @@ class TestCLILoadingIndicator:
         assert cli_obj._command_running is False
         assert cli_obj._command_status == ""
         assert invalidate_mock.call_count == 2
+
+    def test_reload_mcp_now_bypasses_confirmation_prompt(self, capsys):
+        cli_obj = self._make_cli()
+        seen = {}
+
+        def fake_reload():
+            seen["running"] = cli_obj._command_running
+            seen["status"] = cli_obj._command_status
+            print("reload now done")
+
+        with patch.object(cli_obj, "_reload_mcp", side_effect=fake_reload), \
+             patch.object(cli_obj, "_prompt_text_input") as prompt_mock, \
+             patch.object(cli_obj, "_invalidate"):
+            assert cli_obj.process_command("/reload-mcp now")
+
+        output = capsys.readouterr().out
+        assert "⏳ Reloading MCP servers..." in output
+        assert "reload now done" in output
+        prompt_mock.assert_not_called()
+        assert seen == {
+            "running": True,
+            "status": "Reloading MCP servers...",
+        }
+
+    def test_reload_mcp_always_persists_opt_out_and_bypasses_prompt(self, capsys):
+        cli_obj = self._make_cli()
+        seen = {}
+
+        def fake_reload():
+            seen["called"] = True
+            print("reload always done")
+
+        with patch.object(cli_obj, "_reload_mcp", side_effect=fake_reload), \
+             patch.object(cli_obj, "_prompt_text_input") as prompt_mock, \
+             patch.object(cli_obj, "_invalidate"), \
+             patch("cli.save_config_value", return_value=True) as save_mock:
+            assert cli_obj.process_command("/reload-mcp always")
+
+        output = capsys.readouterr().out
+        assert "Future /reload-mcp calls will run without confirmation" in output
+        assert "reload always done" in output
+        prompt_mock.assert_not_called()
+        save_mock.assert_called_once_with("approvals.mcp_reload_confirm", False)
+        assert seen == {"called": True}

@@ -5231,7 +5231,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             return "Installing skill..."
         if cmd_lower.startswith("/skills"):
             return "Processing skills command..."
-        if cmd_lower == "/reload-mcp":
+        if cmd_lower == "/reload-mcp" or cmd_lower.startswith("/reload-mcp "):
             return "Reloading MCP servers..."
         if cmd_lower == "/reload-skills" or cmd_lower == "/reload_skills":
             return "Reloading skills..."
@@ -7974,6 +7974,9 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             print(f"  Reloaded .env ({count} var(s) updated)")
         elif canonical == "reload-mcp":
             # Interactive reload: confirm first (unless the user has opted out).
+            # Explicit subcommands mirror the TUI/gateway flow:
+            #   /reload-mcp now|force  -> bypass this one confirmation
+            #   /reload-mcp always     -> bypass now and persist the opt-out
             # The auto-reload path (file watcher) calls _reload_mcp directly
             # without this confirmation.
             self._confirm_and_reload_mcp(cmd_original)
@@ -9784,6 +9787,31 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         without this prompt), Cancel.  Gated by
         ``approvals.mcp_reload_confirm`` — default on.
         """
+        # Explicit command arguments bypass the interactive prompt.  This
+        # matches the TUI/gateway flow, whose confirmation warning tells users
+        # to run `/reload-mcp now` or `/reload-mcp always`.  Classic CLI used
+        # to ignore those arguments and still prompt, making the documented
+        # path ineffective in terminal sessions.
+        parts = cmd_original.split()
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        if arg in ("now", "force", "--force", "-f", "yes", "approve"):
+            with self._busy_command(self._slow_command_status(cmd_original)):
+                self._reload_mcp()
+            return
+        if arg in ("always", "remember", "--always"):
+            if save_config_value("approvals.mcp_reload_confirm", False):
+                print("🔒 Future /reload-mcp calls will run without confirmation.")
+                print("   Re-enable via `approvals.mcp_reload_confirm: true` in config.yaml.")
+            else:
+                print("⚠️  Couldn't persist opt-out — reloading once.")
+            with self._busy_command(self._slow_command_status(cmd_original)):
+                self._reload_mcp()
+            return
+        if arg and arg not in ("confirm",):
+            print(f"🟡 Unrecognized /reload-mcp option '{parts[1]}'.")
+            print("   Use `/reload-mcp now`, `/reload-mcp always`, or `/reload-mcp` for the prompt.")
+            return
+
         # Gate check — respects prior "Always Approve" clicks.
         try:
             cfg = load_cli_config()
