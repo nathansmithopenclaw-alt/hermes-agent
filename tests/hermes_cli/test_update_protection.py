@@ -196,6 +196,8 @@ def test_cmd_update_refuses_reset_when_ff_only_fails_with_local_commits(
             return SimpleNamespace(stdout="", stderr="", returncode=0)
         if cmd == ["git", "rev-list", "HEAD..origin/main", "--count"]:
             return SimpleNamespace(stdout="3\n", stderr="", returncode=0)
+        if cmd == ["git", "rev-parse", "HEAD"]:
+            return SimpleNamespace(stdout="localhead1234567890\n", stderr="", returncode=0)
         if cmd == ["git", "pull", "--ff-only", "origin", "main"]:
             return SimpleNamespace(stdout="", stderr="fatal: diverged\n", returncode=128)
         if cmd == ["git", "rev-list", "origin/main..HEAD", "--count"]:
