@@ -8460,6 +8460,8 @@ def _print_update_protection_refusal(reasons: list[str]) -> None:
     print()
     print("Use one of:")
     print("  hermes update --preserve-local")
+    print("  hermes update --harvest")
+    print("  hermes update --derive-manifest")
     print("  hermes update --preserve-local --dry-run")
     print("  hermes update --force-destructive-update")
 
@@ -8480,6 +8482,91 @@ def _print_protected_update_summary(result) -> None:
     )
     if result.checks:
         print(f"  ✓ Manifest checks passed ({len(result.checks)})")
+
+
+def _print_derive_manifest_summary(result) -> None:
+    print("→ Derived update-protection manifest")
+    print(f"  Path: {result.manifest_path}")
+    for key in ("commits", "files", "tests", "imports", "commands"):
+        before = result.before_counts.get(key, 0)
+        after = result.after_counts.get(key, 0)
+        print(f"  {key}: {before} → {after}")
+    if result.backup_path:
+        print(f"  Backup: {result.backup_path}")
+    if result.dry_run:
+        print("No files were changed.")
+
+
+def _derive_update_manifest_for_args(args, *, git_cmd: list[str], dry_run: bool = False):
+    from hermes_cli.update_protection import UpdateProtectionError, derive_manifest
+    from hermes_constants import get_hermes_home
+
+    manifest_path_arg = getattr(args, "update_protection_manifest", None)
+    if manifest_path_arg and not Path(manifest_path_arg).expanduser().exists():
+        existing_manifest = None
+    else:
+        existing_manifest = _load_update_protection_manifest_for_update(args)
+    manifest_path = (
+        Path(manifest_path_arg).expanduser()
+        if manifest_path_arg
+        else (
+            existing_manifest.path
+            if existing_manifest is not None and existing_manifest.path is not None
+            else get_hermes_home() / "update-protection.yaml"
+        )
+    )
+
+    try:
+        current_branch = subprocess.run(
+            git_cmd + ["rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        protected_branch = (
+            getattr(args, "local_branch", None)
+            or (existing_manifest.protected_branch if existing_manifest is not None else None)
+            or current_branch
+        )
+        upstream_branch = (
+            getattr(args, "upstream_branch", None)
+            or (existing_manifest.upstream_branch if existing_manifest is not None else None)
+            or "origin/main"
+        )
+        strategy = (
+            getattr(args, "update_strategy", None)
+            or (existing_manifest.strategy if existing_manifest is not None else None)
+            or "rebase"
+        )
+        return derive_manifest(
+            PROJECT_ROOT,
+            protected_branch=protected_branch,
+            upstream_branch=upstream_branch,
+            strategy=strategy,
+            manifest_path=manifest_path,
+            import_allowlist=(
+                existing_manifest.required_imports if existing_manifest is not None else ()
+            ),
+            commands=(
+                existing_manifest.required_commands if existing_manifest is not None else ()
+            ),
+            git_cmd=git_cmd,
+            dry_run=dry_run,
+        )
+    except UpdateProtectionError:
+        raise
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        raise UpdateProtectionError(f"Could not derive update-protection manifest: {detail}") from exc
+
+
+def _print_protected_update_dirty_refusal() -> None:
+    print("✗ Protected update refuses to run with uncommitted changes.")
+    print("  Convert local working-tree changes into a protected commit first:")
+    print("    hermes update --harvest")
+    print("  If the tree is clean but the manifest is stale, rederive it with:")
+    print("    hermes update --derive-manifest")
 
 
 def _manifest_for_protected_update(args, existing_manifest):
@@ -8655,6 +8742,25 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 print(_format_concurrent_instances_message(concurrent, scripts_dir))
                 sys.exit(2)
 
+    git_cmd = ["git"]
+    if sys.platform == "win32":
+        git_cmd = ["git", "-c", "windows.appendAtomically=false"]
+
+    if bool(getattr(args, "derive_manifest", False)):
+        from hermes_cli.update_protection import UpdateProtectionError
+
+        try:
+            result = _derive_update_manifest_for_args(
+                args,
+                git_cmd=git_cmd,
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        except UpdateProtectionError as exc:
+            print(f"✗ Update protection manifest derivation failed: {exc}")
+            sys.exit(1)
+        _print_derive_manifest_summary(result)
+        return
+
     if bool(getattr(args, "dry_run", False)):
         if not bool(getattr(args, "preserve_local", False)):
             print("✗ --dry-run is only supported with --preserve-local.")
@@ -8664,10 +8770,6 @@ def _cmd_update_impl(args, gateway_mode: bool):
             UpdateProtectionError,
             run_protected_update,
         )
-
-        git_cmd = ["git"]
-        if sys.platform == "win32":
-            git_cmd = ["git", "-c", "windows.appendAtomically=false"]
 
         protection_manifest = _manifest_for_protected_update(
             args,
@@ -8823,11 +8925,15 @@ def _cmd_update_impl(args, gateway_mode: bool):
         # protection is active, otherwise it falls through to the normal
         # (upstream) update flow below.
         protection_manifest = _load_update_protection_manifest_for_update(args)
-        protected_update_requested = bool(getattr(args, "preserve_local", False))
+        protected_update_requested = bool(
+            getattr(args, "preserve_local", False) or getattr(args, "harvest", False)
+        )
+        branch = "main"
 
         if protected_update_requested:
             from hermes_cli.update_protection import (
                 UpdateProtectionError,
+                harvest_local_changes,
                 run_protected_update,
             )
 
@@ -8835,6 +8941,43 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 args,
                 protection_manifest,
             )
+            target_branch = getattr(args, "local_branch", None) or protection_manifest.protected_branch
+            status_result = subprocess.run(
+                git_cmd + ["status", "--porcelain"],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if status_result.stdout.strip():
+                if not bool(getattr(args, "harvest", False)):
+                    _print_protected_update_dirty_refusal()
+                    sys.exit(1)
+                if not target_branch:
+                    print("✗ --harvest requires a protected branch in the manifest or --local-branch.")
+                    sys.exit(1)
+                try:
+                    harvested_sha = harvest_local_changes(
+                        PROJECT_ROOT,
+                        branch=target_branch,
+                        git_cmd=git_cmd,
+                    )
+                    if harvested_sha:
+                        print(f"  ✓ Harvested local changes: {harvested_sha[:12]}")
+                    derived = _derive_update_manifest_for_args(
+                        args,
+                        git_cmd=git_cmd,
+                        dry_run=False,
+                    )
+                    _print_derive_manifest_summary(derived)
+                    protection_manifest = derived.manifest
+                except UpdateProtectionError as exc:
+                    print(f"✗ Protected update harvest failed: {exc}")
+                    sys.exit(1)
+                except subprocess.CalledProcessError as exc:
+                    detail = (exc.stderr or exc.stdout or str(exc)).strip()
+                    print(f"✗ Protected update harvest failed: {detail}")
+                    sys.exit(1)
 
             try:
                 protected_result = run_protected_update(

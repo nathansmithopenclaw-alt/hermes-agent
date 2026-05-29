@@ -56,7 +56,29 @@ required_tests:
   - tests/agent/test_context_compressor_summary_continuity.py
 ```
 
-Preview the protected update:
+The durable workflow is:
+
+```bash
+cd /Users/titusclaw/.hermes/hermes-agent
+git checkout smith-crafts/live
+
+# If the tree is dirty, convert the worktree into a protected commit first.
+hermes update --harvest
+```
+
+`--harvest` commits tracked and untracked working-tree changes onto the
+protected branch as `chore(harvest): pre-update harvest <UTCstamp>`, re-derives
+the manifest so the new commit is covered, snapshots the protected history, then
+runs the protected update and verification flow.
+
+If the tree is already clean and only the manifest needs refreshing, regenerate
+it without updating code:
+
+```bash
+hermes update --derive-manifest
+```
+
+Preview the protected update without changing files:
 
 ```bash
 hermes update --preserve-local --dry-run
@@ -68,9 +90,72 @@ Apply the protected update:
 hermes update --preserve-local
 ```
 
-That command fetches upstream, checks out `smith-crafts/live`, rebases or merges
-the configured upstream ref, then runs manifest checks before dependencies and
-gateway restart handling continue.
+That command fetches upstream, refuses dirty working-tree changes, checks out
+`smith-crafts/live`, enables `git rerere`, snapshots the current protected
+history, rebases or merges the configured upstream ref, and runs manifest checks
+before dependency and gateway restart handling continue.
+
+## Dirty-tree rule
+
+When an update-protection manifest is active, a dirty tree is never silently
+stashed and restored as uncommitted edits on the protected path. A dirty
+protected update refuses with guidance unless `--harvest` is supplied.
+
+The raw update path is also refused while protection is active because it would
+reset the checkout to upstream `main`. `--force-destructive-update` remains an
+explicit break-glass option, but it is intentionally outside the Smith Crafts
+runbook.
+
+## Manifest derivation
+
+`hermes update --derive-manifest` regenerates
+`~/.hermes/update-protection.yaml` from:
+
+```bash
+git rev-list --reverse origin/main..smith-crafts/live
+git log --reverse origin/main..smith-crafts/live --name-only --format=
+```
+
+It preserves the existing manifest header, strategy, import allowlist, and
+command list. Required files are the union of touched files that still exist on
+disk, excluding generated/report-heavy paths such as `execution-reports/*` and
+`website/*`. Required tests are the existing required files under `tests/`.
+Existing manifests are copied to
+`<manifest>.pre-rederive-<UTCstamp>.bak` before being rewritten.
+
+Use dry run to check counts before writing:
+
+```bash
+hermes update --derive-manifest --dry-run
+```
+
+The summary prints before/after counts for commits, files, tests, imports, and
+commands.
+
+## Snapshot and rollback
+
+Before a protected merge or rebase, Hermes creates:
+
+- A backup ref: `refs/snapshots/pre-update-<UTCstamp>`
+- A patch: `~/.hermes/update-snapshots/<UTCstamp>/local-diff.patch`
+- A protected commit bundle as format-patch output:
+  `~/.hermes/update-snapshots/<UTCstamp>/protected-commits.patch`
+
+If the merge/rebase fails, or if post-update verification fails, Hermes aborts
+the in-progress operation, resets back to the snapshot ref, and reports the
+restore command. The live tree should not be left half-merged.
+
+The full recommended runbook is:
+
+```bash
+cd /Users/titusclaw/.hermes/hermes-agent
+git checkout smith-crafts/live
+git status --short
+hermes update --harvest              # only when dirty
+hermes update --derive-manifest      # when clean and manifest needs refresh
+hermes update --preserve-local --dry-run
+hermes update --preserve-local
+```
 
 ## Manifest checks
 

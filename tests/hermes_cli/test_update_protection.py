@@ -2,14 +2,23 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from hermes_cli import config as hermes_config
 from hermes_cli import main as hermes_main
 from hermes_cli.update_protection import (
+    CheckResult,
+    DerivedManifestResult,
     LocalPatchManifest,
+    ProtectedUpdateResult,
+    UpdateProtectionError,
+    derive_manifest,
+    ensure_rerere,
+    harvest_local_changes,
     inspect_git_state,
     load_manifest,
     run_manifest_checks,
@@ -30,6 +39,7 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 def _commit(cwd: Path, filename: str, body: str, message: str) -> str:
+    (cwd / filename).parent.mkdir(parents=True, exist_ok=True)
     (cwd / filename).write_text(body, encoding="utf-8")
     _git(cwd, "add", filename)
     _git(cwd, "commit", "-m", message)
@@ -168,6 +178,149 @@ def test_protected_update_dry_run_lists_safe_sequence(tmp_path):
     )
 
 
+def test_derive_manifest_from_git_history_preserves_allowlists_and_backup(tmp_path):
+    _origin, work = _make_repo_with_origin(tmp_path)
+    _git(work, "checkout", "-b", "smith-crafts/live")
+    first_sha = _commit(work, "hermes_cli/local_feature.py", "VALUE = 1\n", "local feature")
+    second_sha = _commit(work, "tests/test_local_feature.py", "def test_ok(): pass\n", "local test")
+    _commit(work, "website/ignored.md", "ignore\n", "ignored website doc")
+    _commit(work, "execution-reports/ignored.txt", "ignore\n", "ignored report")
+    _commit(work, "deleted.txt", "deleted\n", "deleted file")
+    _git(work, "rm", "deleted.txt")
+    _git(work, "commit", "-m", "remove deleted file")
+
+    manifest_path = tmp_path / "update-protection.yaml"
+    manifest_path.write_text(
+        """# Existing Smith Crafts manifest
+# Keep this header.
+protected_branch: old
+upstream_branch: origin/main
+strategy: merge
+required_commits:
+  - oldsha
+required_files:
+  - old.py
+required_imports:
+  - hermes_cli.local_feature
+required_commands:
+  - handoff
+required_tests: []
+""",
+        encoding="utf-8",
+    )
+
+    result = derive_manifest(
+        work,
+        protected_branch="smith-crafts/live",
+        upstream_branch="origin/main",
+        strategy="merge",
+        manifest_path=manifest_path,
+        import_allowlist=("hermes_cli.local_feature",),
+        commands=("handoff",),
+    )
+
+    assert result.backup_path is not None
+    assert result.backup_path.exists()
+    assert result.before_counts["commits"] == 1
+    assert result.after_counts["commits"] == 6
+    assert result.manifest.required_commits[:2] == (first_sha, second_sha)
+    assert result.manifest.required_files == (
+        "hermes_cli/local_feature.py",
+        "tests/test_local_feature.py",
+    )
+    assert result.manifest.required_tests == ("tests/test_local_feature.py",)
+    assert result.manifest.required_imports == ("hermes_cli.local_feature",)
+    assert result.manifest.required_commands == ("handoff",)
+    rendered = manifest_path.read_text(encoding="utf-8")
+    assert "# Existing Smith Crafts manifest" in rendered
+    assert "# local feature" in rendered
+    assert "website/ignored.md" not in rendered
+    assert "execution-reports/ignored.txt" not in rendered
+    assert "deleted.txt" not in rendered
+
+
+def test_derive_manifest_dry_run_does_not_write(tmp_path):
+    _origin, work = _make_repo_with_origin(tmp_path)
+    _git(work, "checkout", "-b", "smith-crafts/live")
+    _commit(work, "local.py", "VALUE = 1\n", "local")
+    manifest_path = tmp_path / "update-protection.yaml"
+
+    result = derive_manifest(
+        work,
+        protected_branch="smith-crafts/live",
+        upstream_branch="origin/main",
+        strategy="merge",
+        manifest_path=manifest_path,
+        dry_run=True,
+    )
+
+    assert result.dry_run is True
+    assert not manifest_path.exists()
+    assert "local.py" in result.yaml_text
+
+
+def test_harvest_local_changes_returns_none_when_clean(tmp_path):
+    _origin, work = _make_repo_with_origin(tmp_path)
+    _git(work, "checkout", "-b", "smith-crafts/live")
+
+    assert harvest_local_changes(work, branch="smith-crafts/live") is None
+
+
+def test_harvest_local_changes_commits_tracked_and_untracked_files(tmp_path):
+    _origin, work = _make_repo_with_origin(tmp_path)
+    _git(work, "checkout", "-b", "smith-crafts/live")
+    (work / "README.md").write_text("changed\n", encoding="utf-8")
+    (work / "new.txt").write_text("new\n", encoding="utf-8")
+
+    sha = harvest_local_changes(work, branch="smith-crafts/live")
+
+    assert sha == _git(work, "rev-parse", "HEAD")
+    assert _git(work, "status", "--porcelain") == ""
+    assert "chore(harvest): pre-update harvest" in _git(work, "log", "-1", "--format=%s")
+    assert "README.md" in _git(work, "show", "--name-only", "--format=", "HEAD")
+    assert "new.txt" in _git(work, "show", "--name-only", "--format=", "HEAD")
+
+
+def test_ensure_rerere_enables_config_idempotently(tmp_path):
+    _origin, work = _make_repo_with_origin(tmp_path)
+
+    ensure_rerere(work)
+    ensure_rerere(work)
+
+    assert _git(work, "config", "--get", "rerere.enabled") == "true"
+    assert _git(work, "config", "--get", "rerere.autoupdate") == "true"
+
+
+def test_protected_update_rolls_back_when_verification_fails(tmp_path, monkeypatch):
+    _origin, work = _make_repo_with_origin(tmp_path)
+    hermes_home = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    _git(work, "checkout", "-b", "smith-crafts/live")
+    pre_update_head = _commit(work, "local.py", "VALUE = 1\n", "local")
+    _git(work, "checkout", "main")
+    _commit(work, "upstream.py", "UPSTREAM = 1\n", "upstream")
+    _git(work, "checkout", "smith-crafts/live")
+    manifest = LocalPatchManifest(
+        protected_branch="smith-crafts/live",
+        upstream_branch="main",
+        strategy="merge",
+        required_files=("missing-after-update.py",),
+    )
+
+    with pytest.raises(UpdateProtectionError) as exc:
+        run_protected_update(manifest, work, fetch=False)
+
+    assert _git(work, "rev-parse", "--short", "HEAD") == pre_update_head
+    assert _git(work, "status", "--porcelain") == ""
+    assert "rolled back" in str(exc.value)
+    refs = _git(work, "for-each-ref", "--format=%(refname)", "refs/snapshots")
+    assert "refs/snapshots/pre-update-" in refs
+    snapshot_dirs = list((hermes_home / "update-snapshots").glob("*"))
+    assert len(snapshot_dirs) == 1
+    assert (snapshot_dirs[0] / "local-diff.patch").exists()
+    assert (snapshot_dirs[0] / "protected-commits.patch").exists()
+
+
 def test_cmd_update_refuses_reset_when_ff_only_fails_with_local_commits(
     monkeypatch,
     tmp_path,
@@ -249,3 +402,172 @@ def test_cmd_update_preserve_local_dry_run_does_not_fetch(
     out = capsys.readouterr().out
     assert "Protected update dry run" in out
     assert "git checkout smith-crafts/live" in out
+
+
+def test_cmd_update_preserve_local_refuses_dirty_tree_without_harvest(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    (tmp_path / ".git").mkdir()
+    manifest_path = tmp_path / "update-protection.yaml"
+    manifest_path.write_text(
+        "protected_branch: smith-crafts/live\nupstream_branch: origin/main\nstrategy: merge\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(hermes_main, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(hermes_main, "_run_pre_update_backup", lambda args: None)
+    monkeypatch.setattr(hermes_main, "_invalidate_update_cache", lambda: None)
+    monkeypatch.setattr(hermes_main, "_clear_bytecode_cache", lambda root: 0)
+    monkeypatch.setattr(hermes_main, "_install_python_dependencies_with_optional_fallback", lambda *a, **kw: None)
+    monkeypatch.setattr(hermes_main, "_refresh_active_lazy_features", lambda: None)
+    monkeypatch.setattr(hermes_main, "_update_node_dependencies", lambda: None)
+    monkeypatch.setattr(hermes_main, "_build_web_ui", lambda *a, **kw: True)
+    monkeypatch.setattr(hermes_main, "_kill_stale_dashboard_processes", lambda *a, **kw: None)
+    monkeypatch.setattr(hermes_main, "_print_curator_first_run_notice", lambda: None)
+    monkeypatch.setattr(hermes_main, "_print_curator_recent_run_notice", lambda: None)
+    monkeypatch.setattr(hermes_main, "_ensure_fhs_path_guard", lambda: None)
+    monkeypatch.setattr(hermes_config, "get_missing_env_vars", lambda required_only=True: [])
+    monkeypatch.setattr(hermes_config, "get_missing_config_fields", lambda: [])
+    monkeypatch.setattr(hermes_config, "check_config_version", lambda: (5, 5))
+    monkeypatch.setattr(hermes_config, "migrate_config", lambda **kw: {"env_added": [], "config_added": []})
+    monkeypatch.setattr("shutil.which", lambda name: None)
+
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        recorded.append(cmd)
+        if cmd == ["git", "remote", "get-url", "origin"]:
+            return SimpleNamespace(stdout="", stderr="", returncode=1)
+        # Upstream now fetches the branch explicitly: ["git", "fetch", "origin", <branch>].
+        if cmd[:3] == ["git", "fetch", "origin"]:
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        if cmd == ["git", "rev-parse", "--abbrev-ref", "HEAD"]:
+            return SimpleNamespace(stdout="smith-crafts/live\n", stderr="", returncode=0)
+        if cmd == ["git", "status", "--porcelain"]:
+            return SimpleNamespace(stdout=" M local.py\n", stderr="", returncode=0)
+        if cmd == [sys.executable, "-m", "pip", "--version"]:
+            return SimpleNamespace(stdout="pip 0\n", stderr="", returncode=0)
+        if cmd[:2] == ["ps", "-A"]:
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(hermes_main.subprocess, "run", fake_run)
+
+    with pytest.raises(SystemExit):
+        hermes_main.cmd_update(
+            SimpleNamespace(
+                preserve_local=True,
+                dry_run=False,
+                harvest=False,
+                update_protection_manifest=str(manifest_path),
+            )
+        )
+
+    assert ["git", "merge", "--no-edit", "origin/main"] not in recorded
+    out = capsys.readouterr().out
+    assert "refuses to run with uncommitted changes" in out
+    assert "hermes update --harvest" in out
+
+
+def test_cmd_update_harvest_commits_derives_then_runs_protected_update(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    (tmp_path / ".git").mkdir()
+    manifest_path = tmp_path / "update-protection.yaml"
+    manifest = LocalPatchManifest(
+        path=manifest_path,
+        protected_branch="smith-crafts/live",
+        upstream_branch="origin/main",
+        strategy="merge",
+        required_imports=("hermes_cli.local_feature",),
+        required_commands=("handoff",),
+    )
+    manifest_path.write_text(
+        "protected_branch: smith-crafts/live\nupstream_branch: origin/main\nstrategy: merge\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(hermes_main, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(hermes_main, "_run_pre_update_backup", lambda args: None)
+    monkeypatch.setattr(hermes_main, "_invalidate_update_cache", lambda: None)
+    monkeypatch.setattr(hermes_main, "_clear_bytecode_cache", lambda root: 0)
+    monkeypatch.setattr(hermes_main, "_install_python_dependencies_with_optional_fallback", lambda *a, **kw: None)
+    monkeypatch.setattr(hermes_main, "_refresh_active_lazy_features", lambda: None)
+    monkeypatch.setattr(hermes_main, "_update_node_dependencies", lambda: None)
+    monkeypatch.setattr(hermes_main, "_build_web_ui", lambda *a, **kw: True)
+    monkeypatch.setattr(hermes_main, "_kill_stale_dashboard_processes", lambda *a, **kw: None)
+    monkeypatch.setattr(hermes_main, "_print_curator_first_run_notice", lambda: None)
+    monkeypatch.setattr(hermes_main, "_print_curator_recent_run_notice", lambda: None)
+    monkeypatch.setattr(hermes_main, "_ensure_fhs_path_guard", lambda: None)
+    monkeypatch.setattr(hermes_config, "get_missing_env_vars", lambda required_only=True: [])
+    monkeypatch.setattr(hermes_config, "get_missing_config_fields", lambda: [])
+    monkeypatch.setattr(hermes_config, "check_config_version", lambda: (5, 5))
+    monkeypatch.setattr(hermes_config, "migrate_config", lambda **kw: {"env_added": [], "config_added": []})
+    monkeypatch.setattr("shutil.which", lambda name: None)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd == ["git", "remote", "get-url", "origin"]:
+            return SimpleNamespace(stdout="", stderr="", returncode=1)
+        # Upstream now fetches the branch explicitly: ["git", "fetch", "origin", <branch>].
+        if cmd[:3] == ["git", "fetch", "origin"]:
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        if cmd == ["git", "rev-parse", "--abbrev-ref", "HEAD"]:
+            return SimpleNamespace(stdout="smith-crafts/live\n", stderr="", returncode=0)
+        if cmd == ["git", "status", "--porcelain"]:
+            return SimpleNamespace(stdout=" M local.py\n", stderr="", returncode=0)
+        if cmd == [sys.executable, "-m", "pip", "--version"]:
+            return SimpleNamespace(stdout="pip 0\n", stderr="", returncode=0)
+        if cmd[:2] == ["ps", "-A"]:
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(hermes_main.subprocess, "run", fake_run)
+
+    import hermes_cli.update_protection as update_protection
+
+    monkeypatch.setattr(update_protection, "load_manifest", lambda path=None, **kw: manifest)
+    monkeypatch.setattr(
+        update_protection,
+        "harvest_local_changes",
+        lambda *a, **kw: "1234567890abcdef",
+    )
+    derived = DerivedManifestResult(
+        manifest=manifest,
+        manifest_path=manifest_path,
+        yaml_text="",
+        before_counts={"commits": 1, "files": 1, "tests": 0, "imports": 1, "commands": 1},
+        after_counts={"commits": 2, "files": 2, "tests": 1, "imports": 1, "commands": 1},
+    )
+    monkeypatch.setattr(update_protection, "derive_manifest", lambda *a, **kw: derived)
+    monkeypatch.setattr(
+        update_protection,
+        "run_protected_update",
+        lambda *a, **kw: ProtectedUpdateResult(
+            branch="smith-crafts/live",
+            upstream="origin/main",
+            strategy="merge",
+            dry_run=False,
+            checks=(CheckResult("file:local.py", True, "exists"),),
+        ),
+    )
+
+    hermes_main.cmd_update(
+        SimpleNamespace(
+            preserve_local=False,
+            harvest=True,
+            dry_run=False,
+            update_protection_manifest=str(manifest_path),
+        )
+    )
+
+    out = capsys.readouterr().out
+    assert "Harvested local changes: 1234567890ab" in out
+    assert "Derived update-protection manifest" in out
+    assert "Protected branch 'smith-crafts/live' updated" in out

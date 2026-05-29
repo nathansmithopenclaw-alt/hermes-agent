@@ -75,6 +75,18 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         help="Update a protected local branch instead of resetting to origin/main.",
     )
     update_parser.add_argument(
+        "--derive-manifest",
+        action="store_true",
+        default=False,
+        help="Regenerate the update-protection manifest from local commits and exit.",
+    )
+    update_parser.add_argument(
+        "--harvest",
+        action="store_true",
+        default=False,
+        help="Commit dirty working-tree changes before a protected update and rederive the manifest.",
+    )
+    update_parser.add_argument(
         "--local-branch",
         default=None,
         help="Protected local branch for --preserve-local (defaults to manifest protected_branch).",
