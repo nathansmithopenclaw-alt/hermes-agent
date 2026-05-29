@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from run_agent import AIAgent
 
 
@@ -34,6 +36,16 @@ def test_init_infers_claude_code_cli_from_provider():
 
 def test_build_api_kwargs_for_claude_code_cli():
     agent, _openai = _make_agent(reasoning_config={"effort": "xhigh"})
+    agent.tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read file",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
 
     kwargs = agent._build_api_kwargs(
         [
@@ -47,6 +59,7 @@ def test_build_api_kwargs_for_claude_code_cli():
     assert kwargs["system_prompt"] == "Be short."
     assert kwargs["prompt_text"] == "User: Say hi"
     assert "messages" in kwargs
+    assert kwargs["tools"] == agent.tools
 
 
 def test_interruptible_api_call_uses_adapter_not_openai(monkeypatch):
@@ -107,3 +120,50 @@ def test_run_conversation_returns_adapter_content(monkeypatch):
     assert result["final_response"] == "final from claude code"
     assert result["completed"] is True
     openai.assert_not_called()
+
+
+def test_claude_code_adapter_error_does_not_native_fallback(monkeypatch):
+    agent, openai = _make_agent(
+        max_iterations=1,
+        fallback_model=[{"provider": "anthropic", "model": "claude-opus-4-7"}],
+    )
+
+    def fake_create(**kwargs):
+        from agent.claude_code_cli_adapter import ClaudeCodeCLIError
+
+        raise ClaudeCodeCLIError("plan lane unavailable")
+
+    monkeypatch.setattr(
+        "agent.claude_code_cli_adapter.create_chat_completion",
+        fake_create,
+    )
+    with patch("agent.anthropic_adapter.build_anthropic_client") as anthropic_client:
+        with pytest.raises(Exception, match="plan lane unavailable"):
+            agent._interruptible_api_call(
+                {
+                    "model": "opus",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "prompt_text": "User: Hi",
+                    "timeout": 5,
+                }
+            )
+
+    openai.assert_not_called()
+    anthropic_client.assert_not_called()
+
+
+def test_claude_code_runtime_disables_configured_fallback_chain():
+    agent, openai = _make_agent(
+        max_iterations=1,
+        fallback_model=[{"provider": "anthropic", "model": "claude-opus-4-7"}],
+    )
+
+    with patch("agent.auxiliary_client.resolve_provider_client") as resolve_provider_client:
+        assert agent._try_activate_fallback() is False
+
+    assert getattr(agent, "provider") == "claude-code"
+    assert getattr(agent, "api_mode") == "claude_code_cli"
+    assert getattr(agent, "model") == "claude-opus-4-7"
+    assert getattr(agent, "_fallback_index") == 0
+    openai.assert_not_called()
+    resolve_provider_client.assert_not_called()

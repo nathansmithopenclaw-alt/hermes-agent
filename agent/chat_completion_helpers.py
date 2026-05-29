@@ -564,6 +564,7 @@ def build_api_kwargs(agent, api_messages: list) -> dict:
         return build_claude_cli_kwargs(
             model=agent.model,
             messages=api_messages,
+            tools=tools_for_api,
             reasoning_config=agent.reasoning_config,
         )
 
@@ -1094,6 +1095,12 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
     auth resolution and client construction — no duplicated provider→key
     mappings.
     """
+    if getattr(agent, "api_mode", None) == "claude_code_cli":
+        logging.warning(
+            "Fallback disabled for claude_code_cli runtime; preserving plan-lane/no-overage invariant."
+        )
+        return False
+
     if reason in {FailoverReason.rate_limit, FailoverReason.billing}:
         # Only start cooldown when leaving the primary provider.  If we're
         # already on a fallback and chain-switching, the primary wasn't the

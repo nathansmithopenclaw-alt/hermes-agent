@@ -1,0 +1,249 @@
+"""Hermes runtime tools exposed as a strict stdio MCP server for Claude Code.
+
+Claude Code owns the tool loop when Hermes runs through ``claude_code_cli``.
+This module gives that loop a narrow, per-turn MCP view of the Hermes tool
+registry while keeping dispatch inside Hermes policy hooks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import sys
+from typing import Any, Iterable
+
+logger = logging.getLogger(__name__)
+
+SERVER_NAME = "hermes"
+
+
+class RuntimeMCPError(RuntimeError):
+    """Raised for bridge configuration or dispatch failures."""
+
+
+def parse_allowed_tools(raw: str | Iterable[str] | None) -> list[str]:
+    """Parse comma/space separated tool names into a stable unique list."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = raw.replace(",", " ").split()
+    else:
+        parts = []
+        for item in raw:
+            parts.extend(str(item).replace(",", " ").split())
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in parts:
+        name = part.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+def _openai_function(tool_schema: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(tool_schema, dict):
+        return None
+    if tool_schema.get("type") == "function" and isinstance(tool_schema.get("function"), dict):
+        return tool_schema["function"]
+    if isinstance(tool_schema.get("name"), str):
+        return tool_schema
+    return None
+
+
+def supported_tool_names_from_schemas(tools: Iterable[dict[str, Any]] | None) -> list[str]:
+    """Return tool names Claude may see, excluding Hermes agent-loop tools."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for tool in tools or []:
+        fn = _openai_function(tool)
+        if not fn:
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+def mcp_tool_name(tool_name: str, *, server_name: str = SERVER_NAME) -> str:
+    return f"mcp__{server_name}__{tool_name}"
+
+
+def claude_mcp_tool_names(tool_names: Iterable[str], *, server_name: str = SERVER_NAME) -> list[str]:
+    return [mcp_tool_name(name, server_name=server_name) for name in tool_names]
+
+
+def _schema_by_name(allowed_tools: Iterable[str]) -> dict[str, dict[str, Any]]:
+    # Runtime MCP runs in a fresh child process, not the parent Hermes CLI
+    # process. Built-in tools are registered by model_tools import, but external
+    # configured MCP servers (e.g. Smith Crafts local MCP) are discovered by
+    # entry points explicitly to avoid slow import-time side effects. Do that
+    # same explicit discovery here so Claude Code can call the exact MCP tools
+    # visible to the parent profile.
+    try:
+        from tools.mcp_tool import discover_mcp_tools
+        discover_mcp_tools()
+    except Exception as exc:  # pragma: no cover - availability varies by env
+        logger.warning("Claude Code runtime MCP discovery skipped/failed: %s", exc)
+
+    from model_tools import get_tool_definitions
+
+    allowed = set(parse_allowed_tools(allowed_tools))
+    definitions = get_tool_definitions(quiet_mode=True) or []
+    schemas: dict[str, dict[str, Any]] = {}
+    for definition in definitions:
+        fn = _openai_function(definition)
+        if not fn:
+            continue
+        name = str(fn.get("name") or "").strip()
+        if name in allowed:
+            schemas[name] = fn
+    return schemas
+
+
+def build_mcp_tools(allowed_tools: Iterable[str]) -> list[Any]:
+    """Convert allowed OpenAI-style Hermes schemas into MCP Tool objects."""
+    try:
+        import mcp.types as types
+    except ImportError as exc:  # pragma: no cover - exercised by CLI startup
+        raise RuntimeMCPError(f"mcp package is required for Claude Code tool bridge: {exc}") from exc
+
+    tools = []
+    for name, spec in sorted(_schema_by_name(allowed_tools).items()):
+        params = spec.get("parameters")
+        if not isinstance(params, dict):
+            params = {"type": "object", "properties": {}}
+        tools.append(
+            types.Tool(
+                name=name,
+                description=spec.get("description") or f"Hermes {name} tool",
+                inputSchema=params,
+            )
+        )
+    return tools
+
+
+def dispatch_tool(
+    tool_name: str,
+    arguments: dict[str, Any] | None,
+    *,
+    allowed_tools: Iterable[str],
+    task_id: str | None = None,
+    user_task: str | None = None,
+) -> str:
+    """Dispatch one MCP call through Hermes' normal tool dispatcher."""
+    allowed = parse_allowed_tools(allowed_tools)
+    if tool_name not in allowed:
+        raise RuntimeMCPError(f"Tool '{tool_name}' is not allowed in this Claude Code MCP bridge.")
+
+    from model_tools import handle_function_call
+
+    return handle_function_call(
+        tool_name,
+        arguments or {},
+        task_id=task_id,
+        user_task=user_task,
+        enabled_tools=allowed,
+    )
+
+
+def create_server(allowed_tools: Iterable[str], *, task_id: str | None = None, user_task: str | None = None) -> Any:
+    """Create the low-level MCP server with an immutable allowlist."""
+    try:
+        from mcp.server import Server
+        import mcp.types as types
+    except ImportError as exc:  # pragma: no cover - install hint
+        raise RuntimeMCPError(f"mcp package is required for Claude Code tool bridge: {exc}") from exc
+
+    allowed = parse_allowed_tools(allowed_tools)
+    server = Server(
+        SERVER_NAME,
+        instructions=(
+            "Restricted Hermes runtime tools for Claude Code. Only tools listed "
+            "by this MCP server are callable, and all calls are rechecked by Hermes."
+        ),
+    )
+
+    @server.list_tools()
+    async def _list_tools() -> list[Any]:
+        return build_mcp_tools(allowed)
+
+    @server.call_tool(validate_input=True)
+    async def _call_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
+        try:
+            result = dispatch_tool(
+                name,
+                arguments,
+                allowed_tools=allowed,
+                task_id=task_id,
+                user_task=user_task,
+            )
+            return [types.TextContent(type="text", text=result)]
+        except Exception as exc:
+            logger.exception("Claude Code MCP tool %s failed closed", name)
+            return types.CallToolResult(
+                content=[
+                    types.TextContent(
+                        type="text",
+                        text=json.dumps({"error": str(exc), "tool": name}, ensure_ascii=False),
+                    )
+                ],
+                isError=True,
+            )
+
+    return server
+
+
+async def run_stdio_server(allowed_tools: Iterable[str], *, task_id: str | None = None, user_task: str | None = None) -> None:
+    from mcp.server.stdio import stdio_server
+
+    server = create_server(allowed_tools, task_id=task_id, user_task=user_task)
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(
+            read_stream,
+            write_stream,
+            server.create_initialization_options(),
+            raise_exceptions=False,
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the Claude Code Hermes runtime MCP server.")
+    parser.add_argument("--allowed-tools", default=os.getenv("HERMES_CLAUDE_CODE_MCP_ALLOWED_TOOLS", ""))
+    parser.add_argument("--task-id", default=os.getenv("HERMES_CLAUDE_CODE_MCP_TASK_ID", ""))
+    parser.add_argument("--verbose", "-v", action="store_true")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO if args.verbose else logging.WARNING,
+        stream=sys.stderr,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    os.environ.setdefault("HERMES_QUIET", "1")
+    os.environ.setdefault("HERMES_REDACT_SECRETS", "true")
+
+    allowed = parse_allowed_tools(args.allowed_tools)
+    if not allowed:
+        sys.stderr.write("Claude Code Hermes runtime MCP server refused empty allowlist.\n")
+        return 2
+
+    try:
+        asyncio.run(run_stdio_server(allowed, task_id=args.task_id or None, user_task=None))
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        logger.exception("Claude Code Hermes runtime MCP server crashed")
+        sys.stderr.write(f"Claude Code Hermes runtime MCP server error: {exc}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

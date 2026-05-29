@@ -1,23 +1,66 @@
 """Claude Code CLI adapter for Hermes' experimental claude_code_cli api_mode.
 
-This is intentionally narrow: it runs ``claude -p`` in JSON mode and returns an
+This is intentionally narrow: it runs ``claude -p`` in stream JSON mode and returns an
 OpenAI ChatCompletion-shaped object so the existing Hermes agent loop can handle
-final text responses. v0 does not pass Hermes tool schemas to Claude Code as
-tool calls; prior tool messages are flattened into the transcript as text.
+final text responses. When Hermes tool schemas are supplied, v1 exposes them to
+Claude Code through a strict, per-run stdio MCP bridge; prior tool messages are
+flattened into the transcript as text.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
+import tempfile
 from types import SimpleNamespace
+from pathlib import Path
 from typing import Any
 
 
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
-DEFAULT_TIMEOUT_SECONDS = 300.0
+# Claude Code Opus plan-lane turns can legitimately run far longer than five
+# minutes. Keep the adapter's subprocess kill timeout at one hour by default so
+# any profile/agent running Opus 4.8 via claude-code is not killed at 300s when
+# no profile-local timeout override is present.
+DEFAULT_TIMEOUT_SECONDS = 3600.0
+TRUE_VALUES = {"1", "true", "yes", "on"}
+FALSE_VALUES = {"0", "false", "no", "off"}
+CLAUDE_CODE_BUILTIN_DENY_TOOLS = (
+    "Task",
+    "AskUserQuestion",
+    "Bash",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "Edit",
+    "EnterPlanMode",
+    "EnterWorktree",
+    "ExitPlanMode",
+    "ExitWorktree",
+    "Glob",
+    "Grep",
+    "Monitor",
+    "NotebookEdit",
+    "PushNotification",
+    "Read",
+    "RemoteTrigger",
+    "ScheduleWakeup",
+    "ShareOnboardingGuide",
+    "Skill",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskOutput",
+    "TaskStop",
+    "TaskUpdate",
+    "WebFetch",
+    "WebSearch",
+    "Write",
+)
 
 
 class ClaudeCodeCLIError(RuntimeError):
@@ -118,7 +161,12 @@ def build_argv(
     model: str,
     effort: str,
     system_prompt: str = "",
+    mcp_config_path: str = "",
+    mcp_tool_names: list[str] | None = None,
 ) -> list[str]:
+    has_mcp_tools = bool(mcp_config_path and mcp_tool_names)
+    visible_tools = "default" if has_mcp_tools else ""
+    allowed_tools = ",".join(mcp_tool_names or [])
     argv = [
         claude_bin,
         "-p",
@@ -127,35 +175,232 @@ def build_argv(
         "--effort",
         effort,
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--permission-mode",
-        "dontAsk",
+        "default" if has_mcp_tools else "dontAsk",
         "--no-session-persistence",
         "--tools",
-        "",
+        visible_tools,
     ]
+    if mcp_config_path and mcp_tool_names:
+        argv.extend(
+            [
+                "--mcp-config",
+                mcp_config_path,
+                "--strict-mcp-config",
+                "--allowedTools",
+                allowed_tools,
+                "--disallowedTools",
+                ",".join(CLAUDE_CODE_BUILTIN_DENY_TOOLS),
+            ]
+        )
     if system_prompt:
         argv.extend(["--system-prompt", system_prompt])
     return argv
+
+
+def build_runtime_mcp_entry(allowed_tool_names: list[str]) -> dict[str, Any]:
+    """Build the Claude Code MCP stdio entry for this Hermes checkout."""
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath = repo_root if not existing_pythonpath else os.pathsep.join([repo_root, existing_pythonpath])
+
+    env: dict[str, str] = {
+        "HERMES_QUIET": "1",
+        "HERMES_REDACT_SECRETS": os.environ.get("HERMES_REDACT_SECRETS", "true"),
+        "PYTHONPATH": pythonpath,
+    }
+    hermes_home = os.environ.get("HERMES_HOME")
+    if hermes_home:
+        env["HERMES_HOME"] = hermes_home
+
+    return {
+        "command": sys.executable,
+        "args": [
+            "-m",
+            "agent.claude_code_runtime_mcp",
+            "--allowed-tools",
+            ",".join(allowed_tool_names),
+        ],
+        "env": env,
+    }
+
+
+def write_runtime_mcp_config(allowed_tool_names: list[str]) -> str:
+    """Write a per-run Claude MCP config and return its path."""
+    payload = {"mcpServers": {"hermes": build_runtime_mcp_entry(allowed_tool_names)}}
+    fd, path = tempfile.mkstemp(prefix="hermes-claude-code-mcp-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    return path
 
 
 def build_kwargs(
     *,
     model: str,
     messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
     reasoning_config: dict[str, Any] | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Build the adapter request dict consumed by create_chat_completion()."""
     system_prompt, prompt_text = split_system_and_transcript(messages)
+    # Honor the configured per-provider/per-model request timeout for the
+    # claude-code CLI subprocess kill, mirroring how the non-stream stale
+    # watchdog reads providers.<id>.stale_timeout_seconds. Without this the
+    # subprocess timeout was hardcoded to DEFAULT_TIMEOUT_SECONDS (300s)
+    # regardless of config, causing "Claude Code CLI timed out after 300s"
+    # on long high-reasoning turns (S83 2026-05-29). Falls back to the
+    # default only when nothing is configured.
+    if timeout is None:
+        try:
+            from hermes_cli.timeouts import get_provider_request_timeout
+
+            timeout = get_provider_request_timeout("claude-code", model)
+        except Exception:
+            timeout = None
     return {
         "model": normalize_model(model),
         "messages": messages,
         "system_prompt": system_prompt,
         "prompt_text": prompt_text,
+        "tools": tools or [],
         "effort": resolve_effort(reasoning_config),
         "timeout": float(timeout or DEFAULT_TIMEOUT_SECONDS),
     }
+
+
+def _env_flag(name: str, *, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in TRUE_VALUES:
+        return True
+    if value in FALSE_VALUES:
+        return False
+    return default
+
+
+def _bool_kwarg(kwargs: dict[str, Any], key: str, *, env_name: str, default: bool) -> bool:
+    if key in kwargs and kwargs[key] is not None:
+        return bool(kwargs[key])
+    return _env_flag(env_name, default=default)
+
+
+def _redacted_excerpt(value: str, *, limit: int = 1200) -> str:
+    text = (value or "").strip()
+    if len(text) > limit:
+        text = text[:limit] + "... [truncated]"
+    text = re.sub(r"sk-ant-[A-Za-z0-9._-]+", "sk-ant-[redacted]", text)
+    text = re.sub(r"(CLAUDE_CODE_OAUTH_TOKEN=)\S+", r"\1[redacted]", text)
+    text = re.sub(r"(ANTHROPIC_API_KEY=)\S+", r"\1[redacted]", text)
+    return text
+
+
+def _is_true(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in TRUE_VALUES
+    return False
+
+
+def _extract_rate_limit_info(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Return Claude Code rate-limit telemetry from known stream shapes."""
+    nested = event.get("rate_limit_event")
+    if isinstance(nested, dict):
+        info = nested.get("rate_limit_info")
+        return info if isinstance(info, dict) else nested
+
+    if event.get("type") == "rate_limit_event" or "rate_limit_info" in event:
+        info = event.get("rate_limit_info")
+        return info if isinstance(info, dict) else event
+
+    return None
+
+
+def _parse_stream_json(stdout: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Parse Claude Code stream-json JSONL into final payload + rate-limit events."""
+    final_payload: dict[str, Any] | None = None
+    rate_limit_events: list[dict[str, Any]] = []
+
+    for line_no, line in enumerate((stdout or "").splitlines(), start=1):
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ClaudeCodeCLIError(
+                f"Claude Code CLI returned invalid stream JSON on line {line_no}."
+            ) from exc
+        if not isinstance(event, dict):
+            raise ClaudeCodeCLIError(
+                f"Claude Code CLI returned non-object stream JSON on line {line_no}."
+            )
+
+        rate_info = _extract_rate_limit_info(event)
+        if rate_info is not None:
+            rate_limit_events.append(rate_info)
+
+        if _extract_content(event):
+            final_payload = event
+        elif event.get("type") in {"result", "assistant_message", "message"}:
+            final_payload = event
+
+    if final_payload is None:
+        raise ClaudeCodeCLIError("Claude Code CLI stream ended without a final response.")
+
+    return final_payload, rate_limit_events
+
+
+def _parse_cli_output(stdout: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Parse current stream-json output, with legacy single-object JSON tolerated."""
+    stripped = (stdout or "").strip()
+    if not stripped:
+        raise ClaudeCodeCLIError("Claude Code CLI returned empty output.")
+    if "\n" in stripped:
+        return _parse_stream_json(stripped)
+
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return _parse_stream_json(stripped)
+    if not isinstance(payload, dict):
+        raise ClaudeCodeCLIError("Claude Code CLI returned non-object JSON.")
+
+    rate_info = _extract_rate_limit_info(payload)
+    rate_limit_events = [rate_info] if rate_info is not None else []
+    return payload, rate_limit_events
+
+
+def enforce_plan_lane(
+    rate_limit_events: list[dict[str, Any]],
+    *,
+    require_plan_limits: bool,
+    allow_missing_rate_event: bool,
+) -> None:
+    """Fail closed when Claude Code telemetry is missing or indicates overage."""
+    if not require_plan_limits:
+        return
+    if not rate_limit_events:
+        if allow_missing_rate_event:
+            return
+        raise ClaudeCodeCLIError(
+            "Claude Code CLI did not emit rate-limit telemetry; refusing to run "
+            "without verified plan-limit accounting."
+        )
+
+    for info in rate_limit_events:
+        if _is_true(info.get("isUsingOverage")):
+            rate_type = info.get("rateLimitType") or info.get("rate_limit_type") or "unknown"
+            status = info.get("status") or "unknown"
+            raise ClaudeCodeCLIError(
+                "Claude Code CLI reports Anthropic overage usage; refusing native "
+                f"fallback or extra-usage route. rateLimitType={rate_type}, status={status}"
+            )
 
 
 def _extract_content(payload: dict[str, Any]) -> str:
@@ -222,13 +467,46 @@ def create_chat_completion(**kwargs: Any) -> SimpleNamespace:
         if not system_prompt:
             system_prompt = _system
     timeout = float(kwargs.get("timeout") or DEFAULT_TIMEOUT_SECONDS)
+    require_plan_limits = _bool_kwarg(
+        kwargs,
+        "require_plan_limits",
+        env_name="HERMES_CLAUDE_CODE_REQUIRE_PLAN_LIMITS",
+        default=True,
+    )
+    allow_missing_rate_event = _bool_kwarg(
+        kwargs,
+        "allow_missing_rate_event",
+        env_name="HERMES_CLAUDE_CODE_ALLOW_MISSING_RATE_EVENT",
+        default=False,
+    )
+    mcp_config_path = ""
+    mcp_tool_names: list[str] = []
+    allowed_tool_names: list[str] = []
+    raw_tools = kwargs.get("tools") or []
+    if raw_tools:
+        from agent.claude_code_runtime_mcp import (
+            claude_mcp_tool_names,
+            supported_tool_names_from_schemas,
+        )
+
+        allowed_tool_names = supported_tool_names_from_schemas(raw_tools)
+        if allowed_tool_names:
+            mcp_config_path = write_runtime_mcp_config(allowed_tool_names)
+            mcp_tool_names = claude_mcp_tool_names(allowed_tool_names)
 
     argv = build_argv(
         claude_bin=claude_bin,
         model=model,
         effort=effort,
         system_prompt=system_prompt,
+        mcp_config_path=mcp_config_path,
+        mcp_tool_names=mcp_tool_names,
     )
+    claude_config_dir = str(kwargs.get("claude_config_dir") or os.getenv("CLAUDE_CONFIG_DIR") or "").strip()
+    env = None
+    if claude_config_dir:
+        env = os.environ.copy()
+        env["CLAUDE_CONFIG_DIR"] = claude_config_dir
     try:
         completed = subprocess.run(
             argv,
@@ -237,20 +515,27 @@ def create_chat_completion(**kwargs: Any) -> SimpleNamespace:
             capture_output=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"Claude Code CLI timed out after {timeout:.0f}s") from exc
+    finally:
+        if mcp_config_path:
+            try:
+                os.unlink(mcp_config_path)
+            except OSError:
+                pass
 
     if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        stdout = (completed.stdout or "").strip()
+        stderr = _redacted_excerpt(completed.stderr or "")
+        stdout = _redacted_excerpt(completed.stdout or "")
         detail = stderr or stdout or f"exit code {completed.returncode}"
         raise ClaudeCodeCLIError(f"Claude Code CLI failed: {detail}")
 
-    try:
-        payload = json.loads(completed.stdout or "{}")
-    except json.JSONDecodeError as exc:
-        raise ClaudeCodeCLIError("Claude Code CLI returned invalid JSON.") from exc
-    if not isinstance(payload, dict):
-        raise ClaudeCodeCLIError("Claude Code CLI returned non-object JSON.")
+    payload, rate_limit_events = _parse_cli_output(completed.stdout or "")
+    enforce_plan_lane(
+        rate_limit_events,
+        require_plan_limits=require_plan_limits,
+        allow_missing_rate_event=allow_missing_rate_event,
+    )
     return response_from_payload(payload, model=model)
