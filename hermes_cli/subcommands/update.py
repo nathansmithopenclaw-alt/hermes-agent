@@ -75,6 +75,12 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         help="Update a protected local branch instead of resetting to origin/main.",
     )
     update_parser.add_argument(
+        "--worktree",
+        action="store_true",
+        default=False,
+        help="Resolve --preserve-local updates in a temporary worktree, then fast-forward the live checkout.",
+    )
+    update_parser.add_argument(
         "--derive-manifest",
         action="store_true",
         default=False,

@@ -46,6 +46,20 @@ def _commit(cwd: Path, filename: str, body: str, message: str) -> str:
     return _git(cwd, "rev-parse", "--short", "HEAD")
 
 
+def _assert_no_protected_update_worktree_residue(
+    cwd: Path,
+    hermes_home: Path | None = None,
+) -> None:
+    worktrees = _git(cwd, "worktree", "list", "--porcelain")
+    branches = _git(cwd, "branch", "--format=%(refname:short)")
+    assert "update-worktrees" not in worktrees
+    assert "hermes/protected-update/" not in branches
+    if hermes_home is not None:
+        update_worktrees = hermes_home / "update-worktrees"
+        if update_worktrees.exists():
+            assert list(update_worktrees.iterdir()) == []
+
+
 def _make_repo_with_origin(tmp_path: Path) -> tuple[Path, Path]:
     if shutil.which("git") is None:
         pytest.skip("git is required for update protection tests")
@@ -176,6 +190,79 @@ def test_protected_update_dry_run_lists_safe_sequence(tmp_path):
         ("git", "rebase", "origin/main"),
         ("manifest-checks",),
     )
+
+
+def test_protected_update_worktree_matches_in_place_fast_forward(tmp_path, monkeypatch):
+    origin, in_place = _make_repo_with_origin(tmp_path)
+    hermes_home = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    base = _git(in_place, "rev-parse", "HEAD")
+    _git(in_place, "checkout", "-b", "smith-crafts/live", base)
+    _git(in_place, "checkout", "main")
+    _commit(in_place, "upstream.txt", "UPSTREAM = 1\n", "upstream")
+    _git(in_place, "push", "origin", "main")
+    _git(in_place, "fetch", "origin")
+    _git(in_place, "checkout", "smith-crafts/live")
+
+    isolated = tmp_path / "isolated"
+    _git(tmp_path, "clone", str(origin), str(isolated))
+    _git(isolated, "config", "user.email", "test@example.com")
+    _git(isolated, "config", "user.name", "Hermes Test")
+    _git(isolated, "checkout", "-b", "smith-crafts/live", base)
+
+    manifest = LocalPatchManifest(
+        protected_branch="smith-crafts/live",
+        upstream_branch="origin/main",
+        strategy="merge",
+        required_files=("upstream.txt",),
+    )
+
+    in_place_result = run_protected_update(manifest, in_place, fetch=False)
+    isolated_result = run_protected_update(
+        manifest,
+        isolated,
+        isolation="worktree",
+        fetch=False,
+    )
+
+    assert in_place_result.isolation == "in_place"
+    assert isolated_result.isolation == "worktree"
+    assert _git(isolated, "rev-parse", "HEAD") == _git(in_place, "rev-parse", "HEAD")
+    assert _git(isolated, "status", "--porcelain") == ""
+    assert _git(in_place, "status", "--porcelain") == ""
+    _assert_no_protected_update_worktree_residue(isolated, hermes_home)
+
+
+def test_protected_update_worktree_conflict_leaves_live_tree_unchanged(
+    tmp_path,
+    monkeypatch,
+):
+    _origin, work = _make_repo_with_origin(tmp_path)
+    hermes_home = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    _git(work, "checkout", "-b", "smith-crafts/live")
+    before_local_head = _commit(work, "README.md", "local\n", "local edit")
+    _git(work, "checkout", "main")
+    _commit(work, "README.md", "upstream\n", "upstream edit")
+    _git(work, "checkout", "smith-crafts/live")
+    before_head = _git(work, "rev-parse", "HEAD")
+    before_status = _git(work, "status", "--porcelain")
+    before_readme = (work / "README.md").read_text(encoding="utf-8")
+    manifest = LocalPatchManifest(
+        protected_branch="smith-crafts/live",
+        upstream_branch="main",
+        strategy="merge",
+    )
+
+    with pytest.raises(UpdateProtectionError) as exc:
+        run_protected_update(manifest, work, isolation="worktree", fetch=False)
+
+    assert _git(work, "rev-parse", "HEAD") == before_head
+    assert _git(work, "rev-parse", "--short", "HEAD") == before_local_head
+    assert _git(work, "status", "--porcelain") == before_status
+    assert (work / "README.md").read_text(encoding="utf-8") == before_readme
+    assert "live checkout was not changed" in str(exc.value)
+    _assert_no_protected_update_worktree_residue(work, hermes_home)
 
 
 def test_derive_manifest_from_git_history_preserves_allowlists_and_backup(tmp_path):
@@ -402,6 +489,44 @@ def test_cmd_update_preserve_local_dry_run_does_not_fetch(
     out = capsys.readouterr().out
     assert "Protected update dry run" in out
     assert "git checkout smith-crafts/live" in out
+
+
+def test_cmd_update_preserve_local_worktree_dry_run_does_not_fetch(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(hermes_main, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(hermes_main, "_run_pre_update_backup", lambda args: None)
+
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        recorded.append(cmd)
+        if cmd == ["git", "remote", "get-url", "origin"]:
+            return SimpleNamespace(stdout="", stderr="", returncode=1)
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(hermes_main.subprocess, "run", fake_run)
+
+    hermes_main.cmd_update(
+        SimpleNamespace(
+            preserve_local=True,
+            worktree=True,
+            dry_run=True,
+            local_branch="smith-crafts/live",
+            upstream_branch="origin/main",
+            update_strategy="merge",
+        )
+    )
+
+    assert ["git", "fetch", "origin"] not in recorded
+    out = capsys.readouterr().out
+    assert "Protected update dry run" in out
+    assert "git worktree add -b <temp-merge-branch> <temp-worktree-dir> smith-crafts/live" in out
+    assert "git merge --ff-only <temp-merge-branch>" in out
 
 
 def test_cmd_update_preserve_local_refuses_dirty_tree_without_harvest(

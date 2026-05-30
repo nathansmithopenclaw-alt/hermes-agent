@@ -83,6 +83,7 @@ class ProtectedUpdateResult:
     upstream: str
     strategy: str
     dry_run: bool
+    isolation: str = "in_place"
     commands: tuple[tuple[str, ...], ...] = ()
     checks: tuple[CheckResult, ...] = ()
 
@@ -443,6 +444,7 @@ def _create_update_snapshot(
     *,
     upstream: str,
     branch: str,
+    ref_source: str = "HEAD",
 ) -> UpdateSnapshot:
     from hermes_constants import get_hermes_home
 
@@ -450,7 +452,7 @@ def _create_update_snapshot(
     ref = f"refs/snapshots/pre-update-{stamp}"
     snapshot_dir = get_hermes_home() / "update-snapshots" / stamp
     snapshot_dir.mkdir(parents=True, exist_ok=True)
-    _run_git(git_cmd, cwd, ["update-ref", ref, "HEAD"], check=True)
+    _run_git(git_cmd, cwd, ["update-ref", ref, ref_source], check=True)
 
     patch_path = snapshot_dir / "local-diff.patch"
     diff = _run_git(git_cmd, cwd, ["diff", f"{upstream}...{branch}"], check=False)
@@ -718,14 +720,180 @@ def planned_protected_update_commands(
     branch: str,
     upstream: str,
     strategy: str,
+    isolation: str = "in_place",
 ) -> tuple[tuple[str, ...], ...]:
     update_cmd = ("git", "rebase", upstream) if strategy == "rebase" else ("git", "merge", "--no-edit", upstream)
+    if isolation == "worktree":
+        return (
+            ("git", "config", "rerere.enabled", "true"),
+            ("git", "config", "rerere.autoupdate", "true"),
+            ("git", "fetch", "origin"),
+            (
+                "git",
+                "worktree",
+                "add",
+                "-b",
+                "<temp-merge-branch>",
+                "<temp-worktree-dir>",
+                branch,
+            ),
+            update_cmd,
+            ("manifest-checks",),
+            ("git", "checkout", branch),
+            ("git", "merge", "--ff-only", "<temp-merge-branch>"),
+            ("git", "worktree", "remove", "--force", "<temp-worktree-dir>"),
+            ("git", "branch", "-D", "<temp-merge-branch>"),
+            ("git", "worktree", "prune"),
+        )
     return (
         ("git", "fetch", "origin"),
         ("git", "checkout", branch),
         update_cmd,
         ("manifest-checks",),
     )
+
+
+def _temp_update_branch_name(target_branch: str) -> str:
+    safe_branch = "".join(
+        ch if ch.isalnum() or ch in {"-", "_", "."} else "-"
+        for ch in target_branch.replace("/", "-")
+    ).strip("-")
+    if not safe_branch:
+        safe_branch = "branch"
+    return f"hermes/protected-update/{safe_branch}-{_utc_stamp()}-{os.getpid()}"
+
+
+def _update_in_worktree(
+    manifest: LocalPatchManifest,
+    cwd: Path,
+    *,
+    git_cmd: list[str],
+    target_branch: str,
+    upstream_ref: str,
+    update_strategy: str,
+    fetch: bool,
+    python_executable: Optional[str],
+    commands: tuple[tuple[str, ...], ...],
+) -> ProtectedUpdateResult:
+    from hermes_constants import get_hermes_home
+
+    status = _run_git(git_cmd, cwd, ["status", "--porcelain"], check=True)
+    if status.stdout.strip():
+        raise UpdateProtectionError(
+            "Protected update refuses to run with uncommitted changes. "
+            "Commit them first, or run: hermes update --harvest"
+        )
+
+    ensure_rerere(cwd, git_cmd)
+    if fetch:
+        _run_git(git_cmd, cwd, ["fetch", "origin"], check=True)
+
+    snapshot = _create_update_snapshot(
+        cwd,
+        git_cmd,
+        upstream=upstream_ref,
+        branch=target_branch,
+        ref_source=target_branch,
+    )
+
+    worktree_root = get_hermes_home() / "update-worktrees"
+    worktree_root.mkdir(parents=True, exist_ok=True)
+    temp_branch = _temp_update_branch_name(target_branch)
+    temp_worktree = worktree_root / temp_branch.replace("/", "-")
+    worktree_created = False
+    checks: tuple[CheckResult, ...] = ()
+
+    try:
+        _run_git(
+            git_cmd,
+            cwd,
+            ["worktree", "add", "-b", temp_branch, str(temp_worktree), target_branch],
+            check=True,
+        )
+        worktree_created = True
+
+        if update_strategy == "rebase":
+            update = _run_git(git_cmd, temp_worktree, ["rebase", upstream_ref], check=False)
+        else:
+            update = _run_git(
+                git_cmd,
+                temp_worktree,
+                ["merge", "--no-edit", upstream_ref],
+                check=False,
+            )
+        if update.returncode != 0:
+            detail = (update.stderr or update.stdout).strip()
+            abort_cmd = (
+                ["rebase", "--abort"] if update_strategy == "rebase" else ["merge", "--abort"]
+            )
+            _run_git(git_cmd, temp_worktree, abort_cmd, check=False)
+            raise UpdateProtectionError(
+                f"Protected {update_strategy} failed in isolated worktree; live checkout was not changed. "
+                f"{detail} {_snapshot_restore_guidance(snapshot, cwd)}"
+            )
+        unresolved = _run_git(
+            git_cmd,
+            temp_worktree,
+            ["diff", "--name-only", "--diff-filter=U"],
+            check=True,
+        )
+        if unresolved.stdout.strip():
+            abort_cmd = (
+                ["rebase", "--abort"] if update_strategy == "rebase" else ["merge", "--abort"]
+            )
+            _run_git(git_cmd, temp_worktree, abort_cmd, check=False)
+            raise UpdateProtectionError(
+                f"Protected {update_strategy} left unresolved conflicts in isolated worktree; "
+                f"live checkout was not changed. {unresolved.stdout.strip()} "
+                f"{_snapshot_restore_guidance(snapshot, cwd)}"
+            )
+
+        checks = tuple(
+            run_manifest_checks(
+                manifest,
+                temp_worktree,
+                git_cmd=git_cmd,
+                python_executable=python_executable,
+            )
+        )
+        failed = [check for check in checks if not check.ok]
+        if failed:
+            summary = "; ".join(f"{check.name}: {check.detail}" for check in failed)
+            raise UpdateProtectionError(
+                f"Post-update verification failed in isolated worktree; live checkout was not changed: "
+                f"{summary}. {_snapshot_restore_guidance(snapshot, cwd)}"
+            )
+
+        checkout = _run_git(git_cmd, cwd, ["checkout", target_branch], check=False)
+        if checkout.returncode != 0:
+            detail = (checkout.stderr or checkout.stdout).strip()
+            raise UpdateProtectionError(
+                f"Could not check out protected branch '{target_branch}' for fast-forward. "
+                f"Live checkout was not merged. {detail}"
+            )
+
+        ff = _run_git(git_cmd, cwd, ["merge", "--ff-only", temp_branch], check=False)
+        if ff.returncode != 0:
+            detail = (ff.stderr or ff.stdout).strip()
+            raise UpdateProtectionError(
+                f"Protected update resolved in isolated worktree, but fast-forwarding "
+                f"'{target_branch}' failed. Live checkout was not force-updated. {detail}"
+            )
+
+        return ProtectedUpdateResult(
+            branch=target_branch,
+            upstream=upstream_ref,
+            strategy=update_strategy,
+            dry_run=False,
+            isolation="worktree",
+            commands=commands,
+            checks=checks,
+        )
+    finally:
+        if worktree_created:
+            _run_git(git_cmd, cwd, ["worktree", "remove", "--force", str(temp_worktree)], check=False)
+        _run_git(git_cmd, cwd, ["branch", "-D", temp_branch], check=False)
+        _run_git(git_cmd, cwd, ["worktree", "prune"], check=False)
 
 
 def run_protected_update(
@@ -736,6 +904,7 @@ def run_protected_update(
     branch: Optional[str] = None,
     upstream: Optional[str] = None,
     strategy: Optional[str] = None,
+    isolation: str = "in_place",
     dry_run: bool = False,
     fetch: bool = True,
     python_executable: Optional[str] = None,
@@ -752,14 +921,36 @@ def run_protected_update(
     update_strategy = (strategy or manifest.strategy).lower()
     if update_strategy not in {"rebase", "merge"}:
         raise UpdateProtectionError("strategy must be 'rebase' or 'merge'")
+    update_isolation = isolation.lower()
+    if update_isolation not in {"in_place", "worktree"}:
+        raise UpdateProtectionError("isolation must be 'in_place' or 'worktree'")
 
-    commands = planned_protected_update_commands(target_branch, upstream_ref, update_strategy)
+    commands = planned_protected_update_commands(
+        target_branch,
+        upstream_ref,
+        update_strategy,
+        update_isolation,
+    )
     if dry_run:
         return ProtectedUpdateResult(
             branch=target_branch,
             upstream=upstream_ref,
             strategy=update_strategy,
             dry_run=True,
+            isolation=update_isolation,
+            commands=commands,
+        )
+
+    if update_isolation == "worktree":
+        return _update_in_worktree(
+            manifest,
+            cwd,
+            git_cmd=git_cmd,
+            target_branch=target_branch,
+            upstream_ref=upstream_ref,
+            update_strategy=update_strategy,
+            fetch=fetch,
+            python_executable=python_executable,
             commands=commands,
         )
 
@@ -814,6 +1005,7 @@ def run_protected_update(
         upstream=upstream_ref,
         strategy=update_strategy,
         dry_run=False,
+        isolation=update_isolation,
         commands=commands,
         checks=checks,
     )

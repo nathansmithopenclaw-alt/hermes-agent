@@ -8460,6 +8460,7 @@ def _print_update_protection_refusal(reasons: list[str]) -> None:
     print()
     print("Use one of:")
     print("  hermes update --preserve-local")
+    print("  hermes update --preserve-local --worktree")
     print("  hermes update --harvest")
     print("  hermes update --derive-manifest")
     print("  hermes update --preserve-local --dry-run")
@@ -8480,6 +8481,8 @@ def _print_protected_update_summary(result) -> None:
     print(
         f"  ✓ Protected branch '{result.branch}' updated with {result.strategy} against {result.upstream}"
     )
+    if getattr(result, "isolation", "in_place") == "worktree":
+        print("  ✓ Used isolated worktree resolution with live fast-forward")
     if result.checks:
         print(f"  ✓ Manifest checks passed ({len(result.checks)})")
 
@@ -8783,6 +8786,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 branch=getattr(args, "local_branch", None),
                 upstream=getattr(args, "upstream_branch", None),
                 strategy=getattr(args, "update_strategy", None),
+                isolation="worktree" if bool(getattr(args, "worktree", False)) else "in_place",
                 dry_run=True,
                 fetch=False,
                 python_executable=sys.executable,
@@ -8987,6 +8991,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     branch=getattr(args, "local_branch", None),
                     upstream=getattr(args, "upstream_branch", None),
                     strategy=getattr(args, "update_strategy", None),
+                    isolation="worktree" if bool(getattr(args, "worktree", False)) else "in_place",
                     dry_run=bool(getattr(args, "dry_run", False)),
                     fetch=False,
                     python_executable=sys.executable,
