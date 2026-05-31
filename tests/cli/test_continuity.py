@@ -8,18 +8,20 @@ from hermes_cli import continuity
 
 
 def test_write_handoff_creates_latest_markdown_and_archive(tmp_path):
-    result = continuity.write_handoff(
-        session_id="session/one",
-        cwd="/tmp/project",
-        agent="Hermes",
-        objective="Finish the continuity MVP",
-        conversation_history=[
-            {"role": "user", "content": "Use token sk-test-supersecret1234567890"},
-            {"role": "assistant", "content": "Working on it"},
-        ],
-        config={"include_recent_messages": True},
-        hermes_home=tmp_path,
-    )
+    # Mock the WS-2 kernel bridge so this stays hermetic (no node subprocess).
+    with patch.object(continuity, "_fetch_kernel_capsule_sections", return_value={}):
+        result = continuity.write_handoff(
+            session_id="session/one",
+            cwd="/tmp/project",
+            agent="Hermes",
+            objective="Finish the continuity MVP",
+            conversation_history=[
+                {"role": "user", "content": "Use token sk-test-supersecret1234567890"},
+                {"role": "assistant", "content": "Working on it"},
+            ],
+            config={"include_recent_messages": True},
+            hermes_home=tmp_path,
+        )
 
     base = tmp_path / "continuity"
     assert result.latest_json == base / "latest.json"
@@ -34,6 +36,43 @@ def test_write_handoff_creates_latest_markdown_and_archive(tmp_path):
     assert latest["session_id"] == "session/one"
     assert "Finish the continuity MVP" in latest["markdown"]
     assert "sk-test-supersecret1234567890" not in result.latest_md.read_text(encoding="utf-8")
+
+
+def test_write_handoff_forwards_kernel_capsule_sections(tmp_path):
+    # WS-2: the handoff capsule carries the Memory Kernel sections across the
+    # /new --continue boundary. The node bridge is mocked so the test is hermetic.
+    fake = {
+        "work_cycle_stack": {"title": "Open work-cycle stack", "body": "Active cycle: demo_root."},
+        "mcp_freshness_warning": {"title": "MCP server freshness", "body": "serving STALE code"},
+    }
+    with patch.object(continuity, "_fetch_kernel_capsule_sections", return_value=fake):
+        result = continuity.write_handoff(
+            session_id="session/kernel",
+            cwd="/tmp/project",
+            agent="stitch",
+            objective="verify kernel forwarding",
+            hermes_home=tmp_path,
+        )
+    latest = json.loads(result.latest_json.read_text(encoding="utf-8"))
+    assert latest["kernel_sections"]["work_cycle_stack"]["body"] == "Active cycle: demo_root."
+    md = result.latest_md.read_text(encoding="utf-8")
+    assert "Memory Kernel (carried across boundary)" in md
+    assert "Active cycle: demo_root." in md
+    assert "serving STALE code" in md
+
+
+def test_write_handoff_kernel_fetch_failure_is_soft(tmp_path):
+    # Fail-soft: when the bridge returns nothing, the capsule is written exactly
+    # as before (no kernel_sections key, markdown still produced).
+    with patch.object(continuity, "_fetch_kernel_capsule_sections", return_value={}):
+        result = continuity.write_handoff(
+            session_id="session/none",
+            agent="stitch",
+            hermes_home=tmp_path,
+        )
+    latest = json.loads(result.latest_json.read_text(encoding="utf-8"))
+    assert "kernel_sections" not in latest
+    assert result.latest_md.exists()
 
 
 def test_load_latest_missing_or_malformed_returns_none(tmp_path):

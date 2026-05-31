@@ -582,6 +582,17 @@ def render_markdown(capsule: dict[str, Any], *, max_chars: int = DEFAULT_MAX_CAP
     next_best = str(capsule.get("next_best_action") or "").strip()
     if next_best:
         lines.extend(["", "## Next Best Action", "", _truncate(next_best, max_chars // 4)])
+    kernel_sections = capsule.get("kernel_sections") or {}
+    if isinstance(kernel_sections, dict) and kernel_sections:
+        lines.extend(["", "## Memory Kernel (carried across boundary)"])
+        for _kid, _sec in kernel_sections.items():
+            if not isinstance(_sec, dict):
+                continue
+            _title = str(_sec.get("title") or _kid).strip()
+            _body = str(_sec.get("body") or "").strip()
+            if not _body:
+                continue
+            lines.extend(["", f"### {_title}", _body])
     warnings = capsule.get("warnings") or []
     if warnings:
         lines.extend(["", "## Warnings"])
@@ -621,6 +632,81 @@ def write_capsule(capsule: dict[str, Any], *, hermes_home: Path | None = None) -
     )
 
 
+# WS-2 bridge: the Memory Kernel boot capsule carries the open work-cycle stack,
+# the last decision-time retrieval, recent canonical-doc deltas, and an MCP
+# staleness warning. Forward those across the /new --continue boundary so a
+# rehydrating Hermes session resumes with that context, not just recent_actions/
+# files_changed/objective.
+_KERNEL_SECTION_IDS = (
+    "work_cycle_stack",
+    "decision_context_recent",
+    "canonical_doc_deltas",
+    "mcp_freshness_warning",
+)
+
+
+def _smith_crafts_workspace() -> str:
+    return (
+        os.environ.get("SMITH_CRAFTS_WORKSPACE")
+        or os.environ.get("OPUS_WORKSPACE")
+        or os.path.expanduser("~/smith-crafts")
+    )
+
+
+def _fetch_kernel_capsule_sections(agent: str | None = None, *, timeout: float = 8.0) -> dict[str, Any]:
+    """Pull the Memory Kernel boot-capsule sections via a short node subprocess.
+
+    Fail-soft by design: any failure (kernel/module absent, node missing,
+    non-zero exit, timeout, unparseable output) returns {} so the handoff
+    capsule is written exactly as before. The kernel call is read-only
+    (compile:false); the kernel remains the source of truth and Hermes workers
+    can also query it directly via MCP.
+    """
+    workspace = _smith_crafts_workspace()
+    module = os.path.join(workspace, "opus-gateway", "lib", "memory-kernel-v0.js")
+    if not os.path.exists(module):
+        return {}
+    node = (
+        os.environ.get("HERMES_NODE_BIN")
+        or shutil.which("node")
+        or os.path.expanduser("~/.nvm/versions/node/v22.22.1/bin/node")
+    )
+    script = (
+        "const k=require(" + json.dumps(module) + ");"
+        "const c=k.memoryBoot({agent:" + json.dumps(agent or "stitch")
+        + ",mode:'compact',return_shape:'compact',compile:false});"
+        "const ids=" + json.dumps(list(_KERNEL_SECTION_IDS)) + ";"
+        "const out={};for(const id of ids){if(c&&c.sections&&c.sections[id])out[id]=c.sections[id];}"
+        "process.stdout.write(JSON.stringify(out));"
+    )
+    try:
+        proc = subprocess.run(
+            [node, "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, "OPUS_WORKSPACE": workspace, "SMITH_CRAFTS_WORKSPACE": workspace},
+        )
+    except Exception:
+        return {}
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return {}
+    try:
+        data = json.loads(proc.stdout.strip())
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, sec in data.items():
+        if isinstance(sec, dict) and sec.get("body"):
+            out[key] = {
+                "title": _truncate(sec.get("title") or key, 120),
+                "body": _truncate(str(sec.get("body")), 1500),
+            }
+    return out
+
+
 def write_handoff(
     *,
     session_id: str | None = None,
@@ -649,6 +735,12 @@ def write_handoff(
             rolling,
             max_chars=int(cfg["max_capsule_chars"]),
         )
+    # WS-2: forward the Memory Kernel sections (fail-soft). Set after the rolling
+    # merge, then re-render markdown so the .md carries them too.
+    kernel_sections = _fetch_kernel_capsule_sections(agent)
+    if kernel_sections:
+        capsule["kernel_sections"] = kernel_sections
+        capsule["markdown"] = render_markdown(capsule, max_chars=int(cfg["max_capsule_chars"]))
     return write_capsule(capsule, hermes_home=hermes_home)
 
 
