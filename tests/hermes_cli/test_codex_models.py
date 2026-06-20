@@ -53,8 +53,22 @@ def test_get_codex_model_ids_falls_back_to_curated_defaults(tmp_path, monkeypatc
     models = get_codex_model_ids()
 
     assert models[: len(DEFAULT_CODEX_MODELS)] == DEFAULT_CODEX_MODELS
+    assert "gpt-5.5-pro" in models
     assert "gpt-5.4" in models
     assert "gpt-5.3-codex-spark" in models
+
+
+def test_get_codex_model_ids_adds_gpt55_pro_when_live_discovery_omits_it(monkeypatch):
+    monkeypatch.setattr(
+        "hermes_cli.codex_models._fetch_models_from_api",
+        lambda access_token: ["gpt-5.5", "gpt-5.4"],
+    )
+
+    models = get_codex_model_ids(access_token="codex-access-token")
+
+    assert models[:2] == ["gpt-5.5", "gpt-5.4"]
+    assert "gpt-5.5-pro" in models
+    assert models.index("gpt-5.5-pro") > models.index("gpt-5.5")
 
 
 def test_get_codex_model_ids_adds_forward_compat_models_from_templates(monkeypatch):
@@ -109,8 +123,15 @@ def test_fetch_from_api_keeps_supported_in_api_false_models(monkeypatch):
     models = codex_models._fetch_models_from_api(access_token="tok")
 
     assert "gpt-5.5" in models
+    assert "gpt-5.5-pro" in models
     assert "gpt-5.3-codex-spark" in models
     assert "gpt-5-internal" not in models
+
+
+def test_openai_codex_provider_catalog_includes_gpt55_pro():
+    from hermes_cli.models import provider_model_ids
+
+    assert "gpt-5.5-pro" in provider_model_ids("openai-codex")
 
 
 def test_model_command_uses_runtime_access_token_for_codex_list(monkeypatch):

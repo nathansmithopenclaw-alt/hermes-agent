@@ -13,6 +13,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CODEX_MODELS: List[str] = [
     "gpt-5.5",
+    # The Codex backend may omit explicit Pro slugs from live discovery while
+    # still allowing callers to request them directly when entitled. Keep the
+    # slug in Hermes' curated openai-codex catalog; backend entitlement remains
+    # the source of truth for actual runtime availability.
+    "gpt-5.5-pro",
     "gpt-5.4-mini",
     "gpt-5.4",
     "gpt-5.3-codex",
@@ -45,6 +50,8 @@ DEFAULT_CODEX_MODELS: List[str] = [
 
 _FORWARD_COMPAT_TEMPLATE_MODELS: List[tuple[str, tuple[str, ...]]] = [
     ("gpt-5.5", ("gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex")),
+    # Smith Crafts: keep gpt-5.5-pro in the curated catalog (Codex OAuth lane).
+    ("gpt-5.5-pro", ("gpt-5.5",)),
     ("gpt-5.4-mini", ("gpt-5.3-codex",)),
     ("gpt-5.4", ("gpt-5.3-codex",)),
     # Surface Spark whenever any compatible Codex template is present so
@@ -68,11 +75,16 @@ def _add_forward_compat_models(model_ids: List[str]) -> List[str]:
         if model_id not in seen:
             ordered.append(model_id)
             seen.add(model_id)
+    # Snapshot of the pre-synthesis (live/curated) set. gpt-5.5-pro must only be
+    # surfaced when gpt-5.5 was actually discovered/curated — never cascaded off
+    # a *synthesized* gpt-5.5 (see test_..._from_templates which omits it).
+    initial_seen = set(seen)
 
     for synthetic_model, template_models in _FORWARD_COMPAT_TEMPLATE_MODELS:
         if synthetic_model in seen:
             continue
-        if any(template in seen for template in template_models):
+        template_source = initial_seen if synthetic_model == "gpt-5.5-pro" else seen
+        if any(template in template_source for template in template_models):
             ordered.append(synthetic_model)
             seen.add(synthetic_model)
 

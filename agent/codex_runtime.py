@@ -173,6 +173,59 @@ def _record_codex_app_server_usage(agent, turn) -> dict[str, Any]:
     }
 
 
+# ── OpenAI SDK 2.24.0 compat shim ───────────────────────────────────────────
+#
+# The Codex backend at chatgpt.com/backend-api/codex sometimes emits
+# response.completed SSE events whose payload has ``output: null`` instead
+# of ``output: []`` (the SDK's expected empty-list shape). OpenAI SDK 2.24.0
+# fails at openai/lib/_parsing/_responses.py:61 with
+# ``TypeError: 'NoneType' object is not iterable`` when accumulating that
+# event during ``responses.stream(...)`` iteration. The error surfaces in
+# the agent's chat loop with no actionable diagnostic and looks like an
+# auth failure (status_code=None) but is actually a parser bug.
+#
+# We patch ``parse_response`` once at import time to coerce
+# ``response.output = []`` when it's None. Hermes's own
+# ``_normalize_codex_response`` already handles the empty-output case by
+# falling back to ``output_text`` or backfilling from stream events.
+#
+# Safe to remove once Hermes upgrades the OpenAI SDK to a version that
+# handles ``output: null`` natively. See ROOT-CAUSE: gpt-5.5 broken in
+# Hermes (May 2026) for context.
+
+def _install_openai_codex_output_none_shim() -> None:
+    try:
+        import openai.lib._parsing._responses as _resp_mod
+    except Exception as exc:  # SDK layout could change across versions
+        logger.debug("Codex output=None shim: openai SDK module not importable (%s)", exc)
+        return
+    if getattr(_resp_mod, "_hermes_codex_output_none_shim_installed", False):
+        return
+    _original_parse_response = _resp_mod.parse_response
+
+    def _patched_parse_response(*args, **kwargs):
+        response = kwargs.get("response")
+        if response is None and args:
+            response = args[-1]
+        if response is not None and getattr(response, "output", None) is None:
+            # The Codex backend gave us a completed event with output=null.
+            # Hermes downstream (codex_responses_adapter._normalize_codex_response)
+            # treats empty output as a fall-back to output_text / stream
+            # accumulator, so coercing to [] is the correct minimal fix.
+            try:
+                response.output = []
+            except Exception:
+                pass
+        return _original_parse_response(*args, **kwargs)
+
+    _resp_mod.parse_response = _patched_parse_response
+    _resp_mod._hermes_codex_output_none_shim_installed = True
+    logger.debug("Codex output=None shim installed on openai SDK parse_response")
+
+
+_install_openai_codex_output_none_shim()
+
+
 def run_codex_app_server_turn(
     agent,
     *,
