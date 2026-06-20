@@ -173,6 +173,12 @@ def _xai_curated_models() -> list[str]:
 
 
 _PROVIDER_MODELS: dict[str, list[str]] = {
+    "claude-code": [
+        "claude-opus-4-7",
+        "opus",
+        "claude-sonnet-4-6",
+        "sonnet",
+    ],
     "nous": [
         # Anthropic
         "anthropic/claude-opus-4.8",
@@ -1206,7 +1212,8 @@ _PROVIDER_ALIASES = {
     "minimax-global": "minimax-oauth",
     "minimax_oauth": "minimax-oauth",
     "claude": "anthropic",
-    "claude-code": "anthropic",
+    "claude-code": "claude-code",
+    "claude_code_cli": "claude-code",
     "deep-seek": "deepseek",
     "opencode": "opencode-zen",
     "zen": "opencode-zen",

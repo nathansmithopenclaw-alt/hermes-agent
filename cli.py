@@ -5330,7 +5330,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         except Exception:
             pass
 
-    
+
     def _show_security_advisories(self):
         """Show a startup banner if any unacked security advisories match.
 
@@ -6382,9 +6382,13 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         from hermes_cli.continuity import build_rehydrate_note
 
         cfg = self._continuity_config()
+        try:
+            max_chars = max(1000, min(20000, int(cfg.get("max_capsule_chars") or 12000)))
+        except (TypeError, ValueError):
+            max_chars = 12000
         note = build_rehydrate_note(
             capsule,
-            max_chars=min(4000, int(cfg.get("max_capsule_chars") or 12000)),
+            max_chars=max_chars,
         )
         self._pending_continuity_note = note
         self._startup_continuity_capsule = capsule if source == "startup" else None
@@ -11240,6 +11244,15 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 self._app.current_buffer.reset()
             except Exception:
                 pass
+
+    def enqueue_external_user_message(self, text: str, source: str = "agent_wake") -> None:
+        """Enqueue an external (non-keyboard) user message into the next-turn queue.
+
+        Generic IPC inject point: lets external paths queue a turn without
+        poking the private _pending_input field directly. (The wake-socket
+        transport that originally used this is not part of the pull-only fleet.)
+        """
+        self._pending_input.put(text)
 
     def chat(self, message, images: list = None) -> Optional[str]:
         """

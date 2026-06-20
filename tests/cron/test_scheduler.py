@@ -787,6 +787,10 @@ class TestDeliverResultWrapping:
         text_sent = adapter.send.call_args[0][1]
         assert "MEDIA:" not in text_sent
         assert "Report" in text_sent
+        # Cron watchdog deliveries must wake in important-notification mode.
+        # Telegram's adapter only sends a push notification when metadata.notify
+        # is true; without this, live-adapter cron deliveries are silent.
+        assert adapter.send.call_args.kwargs["metadata"] == {"notify": True}
 
     def test_no_mirror_to_session_call(self):
         """Cron deliveries should NOT mirror into the gateway session."""
@@ -2596,7 +2600,7 @@ class TestDeliverResultTimeoutCancelsFuture:
         adapter.send.assert_called_once_with(
             "226252250",
             "Hello world",
-            metadata={"thread_id": "7072"},
+            metadata={"thread_id": "7072", "notify": True},
         )
 
 

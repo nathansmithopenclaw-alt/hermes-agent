@@ -812,7 +812,15 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
         delivered = False
         target_errors = []
         if runtime_adapter is not None and loop is not None and getattr(loop, "is_running", lambda: False)():
-            send_metadata = {"thread_id": thread_id} if thread_id else None
+            # Cron deliveries are proactive wakeups, not background progress
+            # chatter.  Gateway final responses mark metadata.notify=True so
+            # platform adapters in "important" notification mode (notably
+            # Telegram) trigger a push notification.  Mirror that behavior here
+            # for live-adapter cron delivery; otherwise watchdog messages are
+            # delivered silently and do not actually wake the operator/Stitch.
+            send_metadata = {"notify": True}
+            if thread_id:
+                send_metadata["thread_id"] = thread_id
             try:
                 # Send cleaned text (MEDIA tags stripped) — not the raw content
                 text_to_send = cleaned_delivery_content.strip()

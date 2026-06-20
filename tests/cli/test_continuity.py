@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -393,3 +394,141 @@ def test_startup_rehydrate_consumes_pending_marker(tmp_path):
     assert not (tmp_path / "continuity" / continuity.PENDING_MARKER).exists()
     assert cli._pending_continuity_note is not None
     assert "resume on startup" in cli._pending_continuity_note
+
+
+def test_project_boot_hook_markdown_is_in_handoff_capsule(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    command = [
+        sys.executable,
+        "-c",
+        "import os; print('# Project Boot\\nactive_session: 83\\nwatchdog: green\\n' + os.environ.get('HERMES_CONTINUITY_PROJECT_PATH', ''))",
+    ]
+
+    result = continuity.write_handoff(
+        session_id="s1",
+        cwd=str(project),
+        objective="Boot Smith Crafts project",
+        config={
+            "project_boot": {
+                "smith_crafts": {
+                    "match_paths": [str(project)],
+                    "command": command,
+                    "timeout_seconds": 5,
+                    "max_chars": 1000,
+                    "instructions": "Run Smith Crafts boot hook.",
+                }
+            }
+        },
+        hermes_home=tmp_path,
+    )
+
+    latest = json.loads(result.latest_json.read_text(encoding="utf-8"))
+    markdown = result.latest_md.read_text(encoding="utf-8")
+    assert latest["project_boot"]["entries"][0]["name"] == "smith_crafts"
+    assert "## Project Boot Context" in markdown
+    assert "active_session: 83" in markdown
+    assert "watchdog: green" in markdown
+    assert "Run Smith Crafts boot hook" in markdown
+
+
+def test_project_boot_hook_can_match_parent_cwd_with_required_marker(tmp_path):
+    home = tmp_path / "home"
+    project = home / "smith-crafts"
+    project.mkdir(parents=True)
+    marker = project / "AGENTS.md"
+    marker.write_text("# marker\n", encoding="utf-8")
+    command = [sys.executable, "-c", "print('Smith Crafts Project Boot Context\\nactive_session: 83\\nWatchdog: green')"]
+
+    result = continuity.write_handoff(
+        session_id="s1",
+        cwd=str(home),
+        objective="Boot Smith Crafts from normal Stitch home cwd",
+        config={
+            "project_boot": {
+                "smith_crafts": {
+                    "match_paths": [str(project), str(home)],
+                    "required_existing_paths": [str(marker)],
+                    "command": command,
+                    "timeout_seconds": 5,
+                    "max_chars": 1000,
+                    "instructions": "Run Smith Crafts boot hook.",
+                }
+            }
+        },
+        hermes_home=tmp_path,
+    )
+
+    latest = json.loads(result.latest_json.read_text(encoding="utf-8"))
+    markdown = result.latest_md.read_text(encoding="utf-8")
+    assert latest["project_boot"]["entries"][0]["matched_path"] == str(home.resolve())
+    assert "Smith Crafts Project Boot Context" in markdown
+    assert "active_session: 83" in markdown
+
+
+def test_project_boot_hook_required_marker_missing_skips_entry(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    missing_marker = home / "smith-crafts" / "AGENTS.md"
+
+    result = continuity.write_handoff(
+        session_id="s1",
+        cwd=str(home),
+        objective="Boot unavailable project",
+        config={
+            "project_boot": {
+                "smith_crafts": {
+                    "match_paths": [str(home)],
+                    "required_existing_paths": [str(missing_marker)],
+                    "command": [sys.executable, "-c", "print('should not run')"],
+                }
+            }
+        },
+        hermes_home=tmp_path,
+    )
+
+    markdown = result.latest_md.read_text(encoding="utf-8")
+    assert "should not run" not in markdown
+    assert "project_boot" not in json.loads(result.latest_json.read_text(encoding="utf-8"))
+
+
+def test_apply_continuity_capsule_uses_configured_capsule_size():
+    import cli as cli_mod
+
+    cli = cli_mod.HermesCLI.__new__(cli_mod.HermesCLI)
+    long_tail = "x" * 5000 + "\nDirect-Report / Watchdog Autonomous Status"
+    capsule = {
+        "schema_version": 1,
+        "session_id": "s1",
+        "markdown": "# Hermes Continuity Handoff\n\n" + long_tail,
+    }
+
+    with patch.object(cli_mod, "CLI_CONFIG", {"continuity": {"enabled": True, "max_capsule_chars": 12000}}):
+        cli._apply_continuity_capsule(capsule, source="manual")
+
+    assert "Direct-Report / Watchdog Autonomous Status" in cli._pending_continuity_note
+
+
+def test_project_boot_hook_failure_warns_without_breaking_handoff(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    result = continuity.write_handoff(
+        session_id="s1",
+        cwd=str(project),
+        objective="Boot with failing hook",
+        config={
+            "project_boot": {
+                "broken": {
+                    "match_paths": [str(project)],
+                    "command": [sys.executable, "-c", "import sys; print('bad hook', file=sys.stderr); sys.exit(3)"],
+                }
+            }
+        },
+        hermes_home=tmp_path,
+    )
+
+    markdown = result.latest_md.read_text(encoding="utf-8")
+    assert "Continuity Handoff" in markdown
+    assert "Project boot hook 'broken' exited 3" in markdown
+    assert "bad hook" in markdown

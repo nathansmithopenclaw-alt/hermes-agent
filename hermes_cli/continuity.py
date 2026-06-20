@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -187,28 +189,57 @@ def _path_matches(cwd: str, raw_path: Any) -> str | None:
         return None
 
 
+def _required_paths_exist(entry: dict[str, Any]) -> bool:
+    required_paths = entry.get("required_existing_paths") or entry.get("required_paths") or []
+    if not required_paths:
+        return True
+    for raw_path in required_paths:
+        try:
+            if not Path(str(raw_path)).expanduser().exists():
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _project_boot_entries(cfg: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    project_boot = cfg.get("project_boot") or {}
+    entries: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(project_boot, dict):
+        if "match_paths" in project_boot or "instructions" in project_boot or "command" in project_boot or "script" in project_boot:
+            entries.append(("project", project_boot))
+        else:
+            for name, value in project_boot.items():
+                if isinstance(value, dict):
+                    entries.append((str(name), value))
+    return entries
+
+
+def _matched_project_boot_entries(cwd: str, cfg: dict[str, Any]) -> list[tuple[str, dict[str, Any], str]]:
+    matches: list[tuple[str, dict[str, Any], str]] = []
+    for name, entry in _project_boot_entries(cfg):
+        if entry.get("enabled") is False:
+            continue
+        if not _required_paths_exist(entry):
+            continue
+        for raw_path in entry.get("match_paths") or []:
+            match = _path_matches(cwd, raw_path)
+            if match:
+                matches.append((name, entry, match))
+                break
+    return matches
+
+
 def _project_boot_hint(cwd: str, cfg: dict[str, Any]) -> dict[str, Any]:
     matched = _matched_project_paths(cwd, cfg.get("project_paths") or [])
     instructions: list[str] = []
-    project_boot = cfg.get("project_boot") or {}
-    entries: list[dict[str, Any]] = []
-    if isinstance(project_boot, dict):
-        if "match_paths" in project_boot or "instructions" in project_boot:
-            entries.append(project_boot)
-        else:
-            entries.extend(v for v in project_boot.values() if isinstance(v, dict))
 
-    for entry in entries:
-        for raw_path in entry.get("match_paths") or []:
-            match = _path_matches(cwd, raw_path)
-            if not match:
-                continue
-            if match not in matched:
-                matched.append(match)
-            instruction = str(entry.get("instructions") or "").strip()
-            if instruction and instruction not in instructions:
-                instructions.append(instruction)
-            break
+    for _name, entry, match in _matched_project_boot_entries(cwd, cfg):
+        if match not in matched:
+            matched.append(match)
+        instruction = str(entry.get("instructions") or "").strip()
+        if instruction and instruction not in instructions:
+            instructions.append(instruction)
 
     instruction_text = " ".join(instructions) if instructions else (
         "Project boot checks may be required before project-specific work."
@@ -217,6 +248,85 @@ def _project_boot_hint(cwd: str, cfg: dict[str, Any]) -> dict[str, Any]:
         "matched_project_paths": matched,
         "instructions": _truncate(instruction_text, 1000),
     }
+
+
+def _project_boot_argv(entry: dict[str, Any]) -> list[str] | None:
+    command = entry.get("command")
+    if command is None and entry.get("script"):
+        command = [str(entry.get("script"))]
+    if isinstance(command, list):
+        argv = [str(part) for part in command if str(part or "").strip()]
+        return argv or None
+    if isinstance(command, str) and command.strip():
+        try:
+            return shlex.split(command)
+        except ValueError:
+            return None
+    return None
+
+
+def run_project_boot_hooks(cwd: str | None = None, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run matched project boot hooks and return bounded markdown snippets.
+
+    Hooks are generic and config-driven. They run as argv arrays with shell=False;
+    failures are captured as warnings so continuity handoff/rehydrate never fails
+    just because project-specific boot context is temporarily unavailable.
+    """
+    cfg = merge_config(config)
+    cwd_text = cwd or os.getcwd()
+    entries: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for name, entry, matched_path in _matched_project_boot_entries(cwd_text, cfg):
+        argv = _project_boot_argv(entry)
+        if not argv:
+            continue
+        try:
+            timeout = max(1, min(60, int(entry.get("timeout_seconds") or entry.get("timeout") or 10)))
+        except (TypeError, ValueError):
+            timeout = 10
+        try:
+            max_chars = max(200, min(20000, int(entry.get("max_chars") or min(6000, cfg["max_capsule_chars"]))))
+        except (TypeError, ValueError):
+            max_chars = min(6000, int(cfg["max_capsule_chars"]))
+        env = os.environ.copy()
+        extra_env = entry.get("env")
+        if isinstance(extra_env, dict):
+            for key, value in extra_env.items():
+                if isinstance(key, str) and key:
+                    env[key] = str(value)
+        env.setdefault("HERMES_CONTINUITY_CWD", cwd_text)
+        env.setdefault("HERMES_CONTINUITY_PROJECT_PATH", matched_path)
+        env.setdefault("HERMES_CONTINUITY_HOOK", name)
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=cwd_text if cwd_text else None,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired:
+            warnings.append(f"Project boot hook {name!r} timed out after {timeout}s.")
+            continue
+        except Exception as exc:
+            warnings.append(f"Project boot hook {name!r} failed to start: {exc}")
+            continue
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode != 0:
+            detail = stderr or stdout or f"exit {proc.returncode}"
+            warnings.append(f"Project boot hook {name!r} exited {proc.returncode}: {_truncate(detail, 500)}")
+            continue
+        if not stdout:
+            continue
+        entries.append({
+            "name": _truncate(name, 120),
+            "matched_path": _truncate(matched_path, 1000),
+            "markdown": _truncate(stdout, max_chars),
+        })
+    return {"entries": entries, "warnings": _bounded_list(warnings, max_items=8, item_limit=700)}
 
 
 def _rolling_markdown(state: dict[str, Any], *, max_chars: int = DEFAULT_MAX_CAPSULE_CHARS) -> str:
@@ -229,6 +339,7 @@ def _rolling_markdown(state: dict[str, Any], *, max_chars: int = DEFAULT_MAX_CAP
         "next_best_action": state.get("next_best_action") or "",
         "warnings": state.get("warnings") or [],
         "project_boot_hint": state.get("project_boot_hint") or {},
+        "project_boot": state.get("project_boot") or {},
     }
     return render_markdown(capsule, max_chars=max_chars)
 
@@ -267,6 +378,8 @@ def _safe_state_payload(state: dict[str, Any], *, max_chars: int) -> dict[str, A
         "matched_project_paths": [],
         "instructions": "Project boot checks may be required before project-specific work.",
     }
+    project_boot = payload.get("project_boot")
+    payload["project_boot"] = project_boot if isinstance(project_boot, dict) else {"entries": [], "warnings": []}
     source_pointers = payload.get("source_pointers")
     payload["source_pointers"] = source_pointers if isinstance(source_pointers, dict) else {}
     payload["markdown"] = _truncate(
@@ -475,7 +588,14 @@ def capsule_from_rolling_state(
     for source_key, target_key in mapping.items():
         value = rolling_state.get(source_key)
         if value not in (None, "", [], {}):
-            merged[target_key] = value
+            if target_key == "warnings":
+                merged[target_key] = _bounded_list(
+                    list(merged.get(target_key) or []) + list(value or []),
+                    max_items=12,
+                    item_limit=700,
+                )
+            else:
+                merged[target_key] = value
     if rolling_state.get("commands_or_tests_run"):
         merged["commands_or_tests_run"] = rolling_state.get("commands_or_tests_run")
     if rolling_state.get("decisions"):
@@ -532,6 +652,15 @@ def create_capsule(
         "project_boot_hint": _project_boot_hint(cwd_text, cfg),
         "terminal": {"columns": terminal_cols},
     }
+    project_boot = run_project_boot_hooks(cwd_text, cfg)
+    if project_boot.get("entries"):
+        capsule["project_boot"] = project_boot
+    if project_boot.get("warnings"):
+        capsule["warnings"] = _bounded_list(
+            list(capsule.get("warnings") or []) + list(project_boot.get("warnings") or []),
+            max_items=12,
+            item_limit=700,
+        )
     capsule["markdown"] = render_markdown(capsule, max_chars=max_chars)
     if len(capsule["markdown"]) > max_chars:
         capsule["markdown"] = _truncate(capsule["markdown"], max_chars)
@@ -598,6 +727,19 @@ def render_markdown(capsule: dict[str, Any], *, max_chars: int = DEFAULT_MAX_CAP
         lines.extend(["", "## Warnings"])
         for warning in warnings:
             lines.append(f"- {_truncate(warning, 500)}")
+    project_boot = capsule.get("project_boot") or {}
+    project_boot_entries = project_boot.get("entries") if isinstance(project_boot, dict) else []
+    if isinstance(project_boot_entries, list) and project_boot_entries:
+        lines.extend(["", "## Project Boot Context"])
+        for entry in project_boot_entries:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "project").strip()
+            matched_path = str(entry.get("matched_path") or "").strip()
+            heading = f"### {name}" if name else "### project"
+            if matched_path:
+                heading += f" ({matched_path})"
+            lines.extend(["", heading, "", _truncate(entry.get("markdown") or "", max(1000, (max_chars * 3) // 4))])
     boot_hint = capsule.get("project_boot_hint") or {}
     instruction = str(boot_hint.get("instructions") or "").strip()
     if instruction:

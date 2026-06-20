@@ -264,6 +264,8 @@ _VALID_API_MODES = {
     # `model.openai_runtime == "codex_app_server"` AND provider in
     # {"openai", "openai-codex"}. Default is unchanged.
     "codex_app_server",
+    # Smith Crafts experimental runtime: delegate the full turn to Claude Code CLI.
+    "claude_code_cli",
 }
 
 
@@ -1271,6 +1273,16 @@ def _resolve_explicit_runtime(
             "requested_provider": requested_provider,
         }
 
+    if provider == "claude-code":
+        return {
+            "provider": "claude-code",
+            "api_mode": "claude_code_cli",
+            "base_url": "claude-code-cli://local",
+            "api_key": "***",
+            "source": "explicit",
+            "requested_provider": requested_provider,
+        }
+
     if provider == "openai-codex":
         base_url = explicit_base_url or DEFAULT_CODEX_BASE_URL
         api_key = explicit_api_key
@@ -1711,6 +1723,16 @@ def resolve_runtime_provider(
             "base_url": base_url,
             "api_key": token,
             "source": "env",
+            "requested_provider": requested_provider,
+        }
+
+    if provider == "claude-code":
+        return {
+            "provider": "claude-code",
+            "api_mode": "claude_code_cli",
+            "base_url": "claude-code-cli://local",
+            "api_key": "***",
+            "source": "claude-code-cli",
             "requested_provider": requested_provider,
         }
 

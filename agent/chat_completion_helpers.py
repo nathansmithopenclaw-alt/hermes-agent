@@ -204,6 +204,9 @@ def interruptible_api_call(agent, api_kwargs: dict):
                     client=request_client,
                     on_first_delta=getattr(agent, "_codex_on_first_delta", None),
                 )
+            elif agent.api_mode == "claude_code_cli":
+                from agent.claude_code_cli_adapter import create_chat_completion
+                result["response"] = create_chat_completion(**api_kwargs)
             elif agent.api_mode == "anthropic_messages":
                 result["response"] = agent._anthropic_messages_create(api_kwargs)
             elif agent.api_mode == "bedrock_converse":
@@ -555,6 +558,14 @@ def interruptible_api_call(agent, api_kwargs: dict):
 def build_api_kwargs(agent, api_messages: list) -> dict:
     """Build the keyword arguments dict for the active API mode."""
     tools_for_api = agent.tools
+
+    if agent.api_mode == "claude_code_cli":
+        from agent.claude_code_cli_adapter import build_kwargs as build_claude_cli_kwargs
+        return build_claude_cli_kwargs(
+            model=agent.model,
+            messages=api_messages,
+            reasoning_config=agent.reasoning_config,
+        )
 
     if agent.api_mode == "anthropic_messages":
         _transport = agent._get_transport()
@@ -1615,6 +1626,9 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
     """
     if agent._interrupt_requested:
         raise InterruptedError("Agent interrupted before streaming API call")
+
+    if agent.api_mode == "claude_code_cli":
+        return agent._interruptible_api_call(api_kwargs)
 
     if agent.api_mode == "codex_responses":
         # Codex streams internally via _run_codex_stream. The main dispatch
