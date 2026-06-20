@@ -447,6 +447,105 @@ def get_pool_strategy(provider: str) -> str:
 DEFAULT_MAX_CONCURRENT_PER_CREDENTIAL = 1
 
 
+# ── Passive Codex CLI sharing helpers ──────────────────────────────────────
+#
+# When HERMES_CODEX_PASSIVE=1, Hermes reads (never writes) the Codex CLI's
+# ~/.codex/auth.json so it can ride along with whatever refresh cadence the
+# Codex desktop app / CodexBar / Codex CLI maintains. This eliminates the
+# OAuth refresh_token_reused race that breaks gpt-5.5 whenever Hermes and
+# another Codex consumer share OpenAI's one-shot rotating refresh tokens.
+
+def _passive_codex_cli_enabled() -> bool:
+    raw = (os.environ.get("HERMES_CODEX_PASSIVE", "") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _codex_cli_auth_path():
+    """Resolve the Codex CLI's auth.json path.
+
+    Order of precedence:
+      1. ``$CODEX_HOME/auth.json`` if ``CODEX_HOME`` is set in the env
+      2. ``<real_user_home>/.codex/auth.json`` from ``pwd.getpwuid()``
+      3. ``Path.home()/.codex/auth.json`` as a last resort
+
+    Step 2 matters: in Hermes profile mode (``HERMES_HOME=.../profiles/<name>``)
+    the process ``HOME`` env is redirected to ``profiles/<name>/home`` so
+    ``Path.home()`` resolves *inside* the profile sandbox, not to the real
+    user's home where ``~/.codex/auth.json`` actually lives. The Codex CLI
+    and Codex desktop app always read/write the real-user-home path.
+    """
+    from pathlib import Path
+
+    codex_home = (os.environ.get("CODEX_HOME") or "").strip()
+    if codex_home:
+        return Path(codex_home).expanduser() / "auth.json"
+    try:
+        import pwd as _pwd
+
+        real_home = _pwd.getpwuid(os.geteuid()).pw_dir
+        if real_home:
+            return Path(real_home) / ".codex" / "auth.json"
+    except Exception:
+        pass
+    return Path.home() / ".codex" / "auth.json"
+
+
+def _read_codex_cli_auth_file_if_passive() -> Optional[Dict[str, str]]:
+    """Read tokens dict from the Codex CLI auth.json. None if disabled/missing/bad.
+
+    Read-only by design. Returns the inner ``tokens`` dict on success; never
+    raises and never writes the file. Used by the credential-pool sync path
+    to adopt fresher Codex tokens managed by the Codex CLI/desktop tools.
+    """
+    if not _passive_codex_cli_enabled():
+        return None
+    import json as _json
+
+    path = _codex_cli_auth_path()
+    try:
+        if not path.is_file():
+            return None
+        payload = _json.loads(path.read_text())
+    except Exception as exc:  # JSONDecodeError on mid-write, OSError, etc.
+        logger.debug("Codex CLI auth.json read failed (%s): %s", path, exc)
+        return None
+    tokens = payload.get("tokens") if isinstance(payload, dict) else None
+    if not isinstance(tokens, dict):
+        return None
+    if not tokens.get("access_token") or not tokens.get("refresh_token"):
+        return None
+    return {
+        "access_token": str(tokens.get("access_token", "")),
+        "refresh_token": str(tokens.get("refresh_token", "")),
+        "id_token": str(tokens.get("id_token", "")),
+    }
+
+
+def _codex_iat(access_token: str) -> int:
+    """Return the JWT ``iat`` (issued-at) for a Codex access token. 0 on failure.
+
+    The id_token JWT carries an iat claim that monotonically increases with
+    each refresh. Comparing iats is how we pick the fresher of two token pairs
+    without needing to trust filesystem mtime or string equality.
+    """
+    if not access_token or access_token.count(".") < 2:
+        return 0
+    import base64 as _b64
+    import json as _json
+
+    try:
+        payload = access_token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims = _json.loads(_b64.urlsafe_b64decode(payload))
+        return int(claims.get("iat") or 0)
+    except Exception:
+        return 0
+
+
+def _now_iso_z() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 class CredentialPool:
     def __init__(self, provider: str, entries: List[PooledCredential]):
         self.provider = provider
@@ -577,7 +676,7 @@ class CredentialPool:
         return entry
 
     def _sync_codex_entry_from_auth_store(self, entry: PooledCredential) -> PooledCredential:
-        """Sync a Codex device_code pool entry from auth.json if tokens differ.
+        """Sync a Codex pool entry from auth.json (and optionally ~/.codex/auth.json).
 
         When a Codex OAuth access token expires (or the ChatGPT account hits
         its 5h/weekly quota), the pool entry gets marked ``STATUS_EXHAUSTED``
@@ -589,16 +688,53 @@ class CredentialPool:
         though fresh credentials are sitting on disk — and every request
         fails with "no available entries (all exhausted or empty)".
 
-        Mirrors the Nous/Anthropic resync paths above.  Only applies to
-        device_code-sourced entries; env/API-key-sourced entries have no
-        auth.json shadow to sync from.
+        Mirrors the Nous/Anthropic resync paths above.  Applies to all
+        OAuth-sourced Codex entries (``device_code`` from the legacy
+        singleton store, and ``manual:device_code`` from explicit
+        ``hermes auth add openai-codex`` logins); env/API-key-sourced entries
+        have no auth.json shadow to sync from.
+
+        Passive Codex CLI sharing (``HERMES_CODEX_PASSIVE=1``): when the
+        env flag is set, ALSO read ``~/.codex/auth.json`` (or
+        ``$CODEX_HOME/auth.json``) and adopt those tokens when they are
+        newer than what we have.  Hermes never writes that file, so the
+        Codex desktop app / CodexBar / Codex CLI remain the sole refresher
+        and refresh-token rotation collisions can't happen.  This is the
+        recommended setup when other Codex OAuth consumers run on the same
+        machine.  See ROOT-CAUSE: gpt-5.5 broken in Hermes (May 2026).
         """
-        if self.provider != "openai-codex" or entry.source != "device_code":
+        if self.provider != "openai-codex" or entry.source not in {
+            "device_code", "manual:device_code",
+        }:
             return entry
         try:
             with _auth_store_lock():
                 auth_store = _load_auth_store()
                 state = _load_provider_state(auth_store, "openai-codex")
+            # ── Passive Codex CLI sharing (HERMES_CODEX_PASSIVE=1) ──
+            # Fold the Codex CLI's ~/.codex/auth.json into the candidate
+            # set as a synthetic "store" before we compare. We pick
+            # whichever (Hermes singleton auth.json, this pool entry,
+            # or Codex CLI auth.json) has the newest JWT iat, and use
+            # that as the canonical "store" the comparison below uses.
+            # Hermes never writes the CLI file, so refresh-token rotation
+            # collisions are eliminated structurally.
+            cli_tokens = _read_codex_cli_auth_file_if_passive()
+            if cli_tokens is not None:
+                store_tokens = state.get("tokens") if isinstance(state, dict) else None
+                store_iat = _codex_iat((store_tokens or {}).get("access_token", ""))
+                entry_iat = _codex_iat(entry.access_token or "")
+                cli_iat = _codex_iat(cli_tokens.get("access_token", ""))
+                # Only adopt CLI tokens when they're newer than BOTH the
+                # singleton store AND our current entry — otherwise we'd
+                # regress a fresher token we already hold.
+                if cli_iat > store_iat and cli_iat > entry_iat:
+                    state = {
+                        "tokens": dict(cli_tokens),
+                        "last_refresh": _now_iso_z(),
+                        "auth_mode": "chatgpt",
+                        "_source": "codex_cli_passive",
+                    }
             if not isinstance(state, dict):
                 return entry
             tokens = state.get("tokens")
@@ -1880,17 +2016,33 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
         # the device_code source as suppressed so it won't be re-seeded from
         # the Hermes auth store.  Without this gate the removal is instantly
         # undone on the next load_pool() call.
-        if _is_suppressed(provider, "device_code"):
+        #
+        # Passive Codex CLI sharing (HERMES_CODEX_PASSIVE=1) bypasses
+        # suppression: turning it on is the explicit user signal that they
+        # want the Codex CLI's auth.json adopted into the pool.
+        passive_active = _passive_codex_cli_enabled()
+        if _is_suppressed(provider, "device_code") and not passive_active:
             return changed, active_sources
 
         state = _load_provider_state(auth_store, "openai-codex")
         tokens = state.get("tokens") if isinstance(state, dict) else None
+
+        # In passive mode, fall back to the Codex CLI auth.json when our own
+        # singleton store is empty (typical for fresh manual:device_code
+        # pool entries that don't seed providers["openai-codex"]). We never
+        # write the CLI file — Codex CLI/desktop apps remain the sole
+        # refresher and OAuth rotation collisions can't happen.
+        cli_tokens = _read_codex_cli_auth_file_if_passive() if passive_active else None
+        if cli_tokens is not None:
+            store_iat = _codex_iat((tokens or {}).get("access_token", ""))
+            if _codex_iat(cli_tokens.get("access_token", "")) > store_iat:
+                tokens = cli_tokens
         # Hermes owns its own Codex auth state — we do NOT auto-import from
-        # ~/.codex/auth.json at pool-load time.  OAuth refresh tokens are
-        # single-use, so sharing them with Codex CLI / VS Code causes
-        # refresh_token_reused race failures.  Users who want to adopt
-        # existing Codex CLI credentials get a one-time, explicit prompt
-        # via `hermes auth openai-codex`.
+        # ~/.codex/auth.json at pool-load time without the explicit passive
+        # opt-in above.  OAuth refresh tokens are single-use, so sharing
+        # them with Codex CLI / VS Code causes refresh_token_reused race
+        # failures.  Users who want to adopt existing Codex CLI credentials
+        # get a one-time, explicit prompt via `hermes auth openai-codex`.
         if isinstance(tokens, dict) and tokens.get("access_token"):
             active_sources.add("device_code")
             custom_label = str(state.get("label") or "").strip()
@@ -1904,7 +2056,7 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
                     "access_token": tokens.get("access_token", ""),
                     "refresh_token": tokens.get("refresh_token"),
                     "base_url": "https://chatgpt.com/backend-api/codex",
-                    "last_refresh": state.get("last_refresh"),
+                    "last_refresh": state.get("last_refresh") if isinstance(state, dict) else None,
                     "label": custom_label or label_from_token(tokens.get("access_token", ""), "device_code"),
                 },
             )

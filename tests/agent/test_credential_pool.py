@@ -2721,6 +2721,219 @@ def test_codex_exhausted_entry_stays_stuck_without_auth_store_update(tmp_path, m
     assert available == []
 
 
+# ── Passive Codex CLI sharing tests (HERMES_CODEX_PASSIVE=1) ───────────────
+#
+# When the user opts in, Hermes adopts tokens from the Codex CLI's
+# ~/.codex/auth.json without ever writing to it, eliminating OAuth
+# refresh_token_reused races between Hermes and the Codex desktop app /
+# CodexBar / Codex CLI. See ROOT-CAUSE: gpt-5.5 broken in Hermes (May 2026).
+
+def _make_codex_jwt(iat_offset: int) -> str:
+    """Build a Codex-shaped JWT carrying iat=now+offset for freshness compare.
+
+    ``iat_offset`` is added to ``time.time()`` so the token is well-formed and
+    not expired. The relative ordering of two ``iat_offset`` values controls
+    which token is "fresher".
+    """
+    import base64 as _b64
+    import json as _json
+
+    iat = int(time.time()) + iat_offset
+    header = _b64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').rstrip(b"=").decode()
+    payload = _b64.urlsafe_b64encode(
+        _json.dumps({"iat": iat, "exp": iat + 7 * 86400, "sub": "user_test"}).encode()
+    ).rstrip(b"=").decode()
+    return f"{header}.{payload}.sig"
+
+
+def _write_codex_cli_auth(path, access: str, refresh: str) -> None:
+    import json as _json
+    from pathlib import Path
+
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(_json.dumps({
+        "tokens": {
+            "access_token": access,
+            "refresh_token": refresh,
+            "id_token": access,
+        },
+        "OPENAI_API_KEY": None,
+    }))
+
+
+def _patch_cli_path(monkeypatch, path):
+    """Redirect _codex_cli_auth_path() at runtime to a test-controlled path."""
+    from pathlib import Path
+    import agent.credential_pool as cp
+    monkeypatch.setattr(cp, "_codex_cli_auth_path", lambda: Path(path))
+
+
+def test_passive_codex_cli_resolves_real_home_under_hermes_profile(tmp_path, monkeypatch):
+    """Regression: in Hermes profile mode HOME is redirected into the profile
+    sandbox, but the Codex CLI auth file lives at the REAL user home. The
+    path resolver must use pwd.getpwuid(), not Path.home(), so passive mode
+    actually finds the CLI tokens."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    # Simulate Hermes profile-mode HOME redirection
+    profile_home = tmp_path / "hermes" / "home"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(profile_home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    from agent.credential_pool import _codex_cli_auth_path
+    from pathlib import Path
+
+    resolved = _codex_cli_auth_path()
+    # Must NOT point inside the profile sandbox — that's the bug we're guarding.
+    assert profile_home not in resolved.parents, (
+        f"resolved path {resolved} leaks into Hermes profile sandbox {profile_home}; "
+        f"Codex CLI tokens live at the real user home, not in the profile"
+    )
+    # CODEX_HOME override still wins when set
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "override_codex"))
+    assert _codex_cli_auth_path() == Path(str(tmp_path / "override_codex")) / "auth.json"
+
+
+def test_passive_codex_cli_adopts_newer_tokens(tmp_path, monkeypatch):
+    """With HERMES_CODEX_PASSIVE=1, sync adopts tokens from ~/.codex/auth.json
+    when their JWT iat is newer than what Hermes has cached."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    # Set passive only when we sync — keep it off during pool seeding so we
+    # control which entry exists.
+    monkeypatch.delenv("HERMES_CODEX_PASSIVE", raising=False)
+
+    # Hermes has stale tokens
+    old_access = _make_codex_jwt(100)
+    _write_auth_store(tmp_path, _codex_auth_store(old_access, "refresh-HERMES-OLD"))
+
+    # Codex CLI has fresher tokens
+    new_access = _make_codex_jwt(200)
+    cli_path = tmp_path / "fake_codex" / "auth.json"
+    _write_codex_cli_auth(cli_path, new_access, "refresh-CLI-NEW")
+    _patch_cli_path(monkeypatch, cli_path)
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("openai-codex")
+    entry = pool.select()
+    assert entry is not None
+    assert entry.access_token == old_access  # seeded only from singleton
+
+    # Now flip passive on and run sync — should adopt the fresher CLI tokens.
+    monkeypatch.setenv("HERMES_CODEX_PASSIVE", "1")
+    synced = pool._sync_codex_entry_from_auth_store(entry)
+    assert synced.access_token == new_access, "should adopt newer CLI token"
+    assert synced.refresh_token == "refresh-CLI-NEW"
+
+
+def test_passive_codex_cli_disabled_by_default(tmp_path, monkeypatch):
+    """Without HERMES_CODEX_PASSIVE=1, ~/.codex/auth.json must be ignored
+    even when it has fresher tokens. Default behavior is unchanged."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.delenv("HERMES_CODEX_PASSIVE", raising=False)
+
+    old_access = _make_codex_jwt(100)
+    _write_auth_store(tmp_path, _codex_auth_store(old_access, "refresh-HERMES-OLD"))
+    cli_path = tmp_path / "fake_codex" / "auth.json"
+    _write_codex_cli_auth(cli_path, _make_codex_jwt(200), "refresh-CLI-NEW")
+    _patch_cli_path(monkeypatch, cli_path)
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("openai-codex")
+    entry = pool.select()
+    assert entry is not None
+
+    synced = pool._sync_codex_entry_from_auth_store(entry)
+    # No-op: CLI tokens must not leak in when passive mode is off.
+    assert synced is entry
+    assert synced.access_token == old_access
+
+
+def test_passive_codex_cli_keeps_hermes_tokens_when_newer(tmp_path, monkeypatch):
+    """Passive sync must not regress fresher Hermes tokens to older CLI tokens."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("HERMES_CODEX_PASSIVE", "1")
+
+    new_access = _make_codex_jwt(300)
+    _write_auth_store(tmp_path, _codex_auth_store(new_access, "refresh-HERMES-NEW"))
+    cli_path = tmp_path / "fake_codex" / "auth.json"
+    _write_codex_cli_auth(cli_path, _make_codex_jwt(100), "refresh-CLI-OLD")
+    _patch_cli_path(monkeypatch, cli_path)
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("openai-codex")
+    entry = pool.select()
+    assert entry is not None
+    assert entry.access_token == new_access  # Hermes already has the fresher pair
+
+    synced = pool._sync_codex_entry_from_auth_store(entry)
+    assert synced is entry  # no change, no regression
+
+
+def test_passive_codex_cli_handles_missing_file(tmp_path, monkeypatch):
+    """Passive mode with no Codex CLI auth.json on disk must not crash."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("HERMES_CODEX_PASSIVE", "1")
+    _write_auth_store(tmp_path, _codex_auth_store("access-A", "refresh-A"))
+    _patch_cli_path(monkeypatch, tmp_path / "does_not_exist" / "auth.json")
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("openai-codex")
+    entry = pool.select()
+    assert entry is not None
+    synced = pool._sync_codex_entry_from_auth_store(entry)
+    assert synced is entry  # graceful no-op
+
+
+def test_passive_codex_cli_handles_corrupted_file(tmp_path, monkeypatch):
+    """A half-written / corrupt ~/.codex/auth.json must not break Hermes."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("HERMES_CODEX_PASSIVE", "1")
+    _write_auth_store(tmp_path, _codex_auth_store("access-A", "refresh-A"))
+
+    cli_path = tmp_path / "fake_codex" / "auth.json"
+    cli_path.parent.mkdir(parents=True, exist_ok=True)
+    cli_path.write_text('{"tokens": {"access_token": "abc"')  # truncated JSON
+    _patch_cli_path(monkeypatch, cli_path)
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("openai-codex")
+    entry = pool.select()
+    assert entry is not None
+    synced = pool._sync_codex_entry_from_auth_store(entry)
+    assert synced is entry  # JSON parse error → graceful no-op
+
+
+def test_passive_codex_cli_never_writes_cli_file(tmp_path, monkeypatch):
+    """Hermes MUST never write to ~/.codex/auth.json — the CLI file is the
+    Codex desktop app/CodexBar/Codex CLI's responsibility. This is the
+    safety contract that prevents the refresh-token rotation race."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("HERMES_CODEX_PASSIVE", "1")
+    _write_auth_store(tmp_path, _codex_auth_store(_make_codex_jwt(100), "refresh-A"))
+    cli_path = tmp_path / "fake_codex" / "auth.json"
+    _write_codex_cli_auth(cli_path, _make_codex_jwt(200), "refresh-CLI")
+    _patch_cli_path(monkeypatch, cli_path)
+
+    original_bytes = cli_path.read_bytes()
+    original_mtime = cli_path.stat().st_mtime_ns
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("openai-codex")
+    entry = pool.select()
+    assert entry is not None
+    pool._sync_codex_entry_from_auth_store(entry)
+
+    assert cli_path.read_bytes() == original_bytes, "Hermes wrote to CLI auth file"
+    assert cli_path.stat().st_mtime_ns == original_mtime, "Hermes touched CLI auth file mtime"
+
+
 # ---------------------------------------------------------------------------
 # xAI OAuth terminal error quarantine
 # ---------------------------------------------------------------------------
