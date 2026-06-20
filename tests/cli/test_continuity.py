@@ -333,7 +333,14 @@ def test_new_continue_uses_rolling_state_with_sparse_history_and_consumes_marker
     with patch.object(cli_mod, "CLI_CONFIG", {"continuity": {"enabled": True}}), \
          patch("hermes_cli.continuity.get_hermes_home", return_value=tmp_path), \
          patch.object(cli_mod, "_cprint"), \
+         patch.object(
+             cli_mod,
+             "load_cli_config",
+             return_value={"approvals": {"destructive_slash_confirm": False}},
+         ), \
          patch.object(cli, "new_session", side_effect=spy_new_session):
+        # Upstream now gates destructive /new behind a confirmation modal;
+        # disable that gate here so the test exercises the continuity path.
         assert cli.process_command("/new --continue")
 
     assert seen["marker_before_reset"] is True
