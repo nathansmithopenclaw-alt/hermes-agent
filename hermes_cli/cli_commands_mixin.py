@@ -257,42 +257,61 @@ class CLICommandsMixin:
             stopped = interrupt_all(reason="/stop")
             print(f"  ✅ Interrupted {stopped} background delegation(s).")
 
-    def _handle_agents_command(self):
-        """Handle /agents — show background processes and agent status."""
+    def _handle_agents_command(self, cmd_original: str = "/agents"):
+        """Handle /agents — select named Hermes agents and show running tasks."""
         from cli import _cprint
         from tools.process_registry import format_uptime_short, process_registry
+
+        arg = ""
+        parts = cmd_original.split(maxsplit=1)
+        if len(parts) > 1:
+            arg = parts[1].strip()
 
         processes = process_registry.list_sessions()
         running = [p for p in processes if p.get("status") == "running"]
         finished = [p for p in processes if p.get("status") != "running"]
+        agents = self._named_hermes_agents()
 
-        _cprint(f"  Running processes: {len(running)}")
+        if arg and arg.lower() not in {"list", "ls", "status", "show"}:
+            selected: dict | None = None
+            if arg.isdigit():
+                idx = int(arg) - 1
+                if 0 <= idx < len(agents):
+                    selected = agents[idx]
+            else:
+                lowered = arg.lower().replace(" ", "")
+                aliases = {"pickle": "picklerick", "pickle-rick": "picklerick", "desktopvision": "desktop-vision"}
+                lowered = aliases.get(lowered, lowered)
+                for agent in agents:
+                    if lowered in {str(agent.get("profile", "")).lower(), str(agent.get("profile", "")).lower().replace("-", "")}:
+                        selected = agent
+                        break
+            if not selected:
+                _cprint(f"  Unknown Hermes agent: {arg}")
+                _cprint("  Available agents:")
+                for line in self._format_named_hermes_agent_lines(agents):
+                    _cprint(line)
+                return
+            ok, msg = self._open_named_hermes_agent(selected)
+            _cprint(f"  {'✅' if ok else '❌'} {msg}")
+            return
+
+        _cprint("  Hermes agents — select one with /agents <number|name> to talk directly")
+        for line in self._format_named_hermes_agent_lines(agents):
+            _cprint(line)
+        _cprint("  Examples: /agents 1   /agents morpheus   /agents picklerick")
+
+        _cprint(f"  Running background processes: {len(running)}")
         for p in running:
             cmd = p.get("command", "")[:80]
             up = format_uptime_short(p.get("uptime_seconds", 0))
             _cprint(f"    {p.get('session_id', '?')} · {up} · {cmd}")
 
         if finished:
-            _cprint(f"  Recently finished: {len(finished)}")
-
-        # Background (async) delegations — delegate_task(background=true)
-        try:
-            from tools.async_delegation import list_async_delegations
-            delegations = list_async_delegations()
-        except Exception:
-            delegations = []
-        running_d = [d for d in delegations if d.get("status") == "running"]
-        if delegations:
-            _cprint(f"  Background delegations: {len(running_d)} running")
-            for d in delegations:
-                goal = (d.get("goal") or "")[:60]
-                _cprint(
-                    f"    {d.get('delegation_id', '?')} · "
-                    f"{d.get('status', '?')} · {goal}"
-                )
+            _cprint(f"  Recently finished background processes: {len(finished)}")
 
         agent_running = getattr(self, "_agent_running", False)
-        _cprint(f"  Agent: {'running' if agent_running else 'idle'}")
+        _cprint(f"  This session: {'running' if agent_running else 'idle'}")
 
     def _handle_paste_command(self):
         """Handle /paste — explicitly check clipboard for an image.

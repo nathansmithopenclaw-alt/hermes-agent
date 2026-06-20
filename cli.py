@@ -3613,7 +3613,9 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
 
         if not self._resumed:
             self._maybe_load_startup_continuity()
-        
+
+        self._set_terminal_window_title(reason="startup")
+
         # History file for persistent input recall across sessions
         self._history_file = _hermes_home / ".hermes_history"
         self._last_invalidate: float = 0.0  # throttle UI repaints
@@ -5546,6 +5548,158 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
 
 
 
+
+    def _set_terminal_window_title(self, *, reason: str = "") -> None:
+        """Best-effort terminal/window title for macOS/iTerm and xterm-compatible terminals."""
+        if not getattr(sys.stdout, "isatty", lambda: False)():
+            return
+        try:
+            from hermes_cli.profiles import get_active_profile_name
+            profile = get_active_profile_name() or "default"
+        except Exception:
+            profile = os.getenv("HERMES_PROFILE") or os.getenv("HERMES_ACTIVE_PROFILE") or "default"
+        model = str(getattr(self, "model", "") or "model?").split("/")[-1]
+        sid = str(getattr(self, "session_id", "") or "")
+        sid_short = sid[-6:] if len(sid) >= 6 else sid or "new"
+        title = f"Hermes · {profile} · {model} · {sid_short}"
+        try:
+            sys.stdout.write(f"\033]0;{title}\007")
+            sys.stdout.flush()
+        except Exception:
+            return
+
+    def _named_hermes_agents(self) -> list[dict]:
+        """Return configured Hermes profiles with live tmux/process status."""
+        agents: list[dict] = []
+        try:
+            import subprocess as _subprocess
+            from hermes_cli.profiles import list_profiles
+
+            profiles = [p for p in list_profiles() if p.name != "default"]
+            ps_out = _subprocess.run(
+                ["/bin/ps", "-axo", "pid=,command="],
+                text=True,
+                stdout=_subprocess.PIPE,
+                stderr=_subprocess.DEVNULL,
+                timeout=2,
+            ).stdout
+            tmux_out = _subprocess.run(
+                ["/usr/bin/env", "tmux", "list-sessions", "-F", "#{session_name}"],
+                text=True,
+                stdout=_subprocess.PIPE,
+                stderr=_subprocess.DEVNULL,
+                timeout=2,
+            ).stdout
+            tmux_sessions = {s.strip() for s in tmux_out.splitlines() if s.strip()}
+
+            for p in sorted(profiles, key=lambda x: x.name):
+                profile = p.name
+                tmux_name = f"hermes-{profile}"
+                proc_live = (
+                    f" -p {profile}" in ps_out
+                    or f" --profile {profile}" in ps_out
+                    or f"/hermes -p {profile}" in ps_out
+                    or f"/hermes --profile {profile}" in ps_out
+                )
+                tmux_live = tmux_name in tmux_sessions
+                status = "live" if proc_live or tmux_live else "stopped"
+                agents.append(
+                    {
+                        "profile": profile,
+                        "description": getattr(p, "description", "") or "",
+                        "tmux": tmux_name,
+                        "tmux_live": tmux_live,
+                        "process_live": proc_live,
+                        "status": status,
+                    }
+                )
+        except Exception as exc:
+            return [{"profile": "error", "status": "error", "description": str(exc), "tmux": "", "tmux_live": False, "process_live": False}]
+        return agents
+
+    def _format_named_hermes_agent_lines(self, agents: list[dict] | None = None) -> list[str]:
+        """Return selectable Hermes agent lines for /agents."""
+        rows = agents if agents is not None else self._named_hermes_agents()
+        lines: list[str] = []
+        for i, agent in enumerate(rows, start=1):
+            profile = agent.get("profile", "?")
+            status = agent.get("status", "?")
+            surface = []
+            if agent.get("tmux_live"):
+                surface.append(agent.get("tmux", "tmux"))
+            if agent.get("process_live"):
+                surface.append("process")
+            detail = f" ({', '.join(surface)})" if surface else ""
+            desc = agent.get("description") or ""
+            desc_text = f" — {desc[:80]}" if desc else ""
+            lines.append(f"    {i}. {profile} · {status}{detail}{desc_text}")
+        return lines
+
+    def _build_named_hermes_agent_launch(self, agent: dict) -> tuple[dict | None, str | None]:
+        """Return a same-terminal relaunch spec for a selectable Hermes profile."""
+        profile = str(agent.get("profile") or "").strip()
+        if not profile or profile == "error":
+            return None, "invalid agent profile"
+
+        tmux_name = str(agent.get("tmux") or f"hermes-{profile}")
+        workdir = "/Users/titusclaw/smith-crafts"
+        morpheus_launcher = "/Users/titusclaw/smith-crafts/scripts/agents/launch-hermes-morpheus.sh"
+        env: dict[str, str] = {}
+        cwd = workdir
+
+        if profile == "morpheus" and Path(morpheus_launcher).exists():
+            argv = [morpheus_launcher]
+            cwd = "/Users/titusclaw/smith-crafts/agents/morpheus"
+            env.update(
+                {
+                    "HERMES_PROFILE": "morpheus",
+                    "MORPHEUS_FORCE_API_PRO": "1",
+                    "MORPHEUS_TITLE": "Hermes · morpheus · gpt-5.5-pro · direct",
+                }
+            )
+        elif profile == "titus":
+            # Nathan's direct Titus chat should feel exactly like talking to Stitch:
+            # a normal Hermes CLI process in the current iTerm window, not a tmux
+            # attachment viewport.  The long-lived hermes-titus tmux session can
+            # remain available for background supervision, but /agents titus and
+            # the titus launcher should open a fresh standard Hermes Titus CLI.
+            argv = ["/Users/titusclaw/.local/bin/hermes", "--profile", "titus", "--yolo"]
+        elif agent.get("tmux_live"):
+            argv = ["/usr/bin/env", "tmux", "attach", "-t", tmux_name]
+        else:
+            argv = ["/Users/titusclaw/.local/bin/hermes", "-p", profile]
+
+        return {"argv": argv, "cwd": cwd, "env": env, "profile": profile}, None
+
+    def _open_named_hermes_agent(self, agent: dict) -> tuple[bool, str]:
+        """Switch this terminal session to a selectable Hermes profile for direct chat."""
+        launch, err = self._build_named_hermes_agent_launch(agent)
+        if err or not launch:
+            return False, err or "invalid agent launch"
+
+        profile = str(launch.get("profile") or agent.get("profile") or "agent")
+        relaunch_file = os.environ.get("HERMES_TUI_RELAUNCH_FILE")
+        if relaunch_file:
+            try:
+                Path(relaunch_file).write_text(json.dumps(launch), encoding="utf-8")
+                return True, f"switching current terminal to {profile}\n__HERMES_TUI_RELAUNCH_REQUESTED__"
+            except Exception as exc:
+                return False, f"failed to prepare current-terminal switch for {profile}: {exc}"
+
+        argv = [str(x) for x in launch.get("argv") or []]
+        if not argv:
+            return False, f"invalid launch argv for {profile}"
+        env = os.environ.copy()
+        env.update({str(k): str(v) for k, v in (launch.get("env") or {}).items()})
+        cwd = str(launch.get("cwd") or os.getcwd())
+        try:
+            os.chdir(cwd)
+        except Exception:
+            pass
+        try:
+            os.execvpe(argv[0], argv, env)
+        except Exception as exc:
+            return False, f"failed to switch current terminal to {profile}: {exc}"
 
     def _write_osc52_clipboard(self, text: str) -> None:
         """Copy *text* to terminal clipboard via OSC 52."""
@@ -8058,7 +8212,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         elif canonical == "stop":
             self._handle_stop_command()
         elif canonical == "agents":
-            self._handle_agents_command()
+            self._handle_agents_command(cmd_original)
         elif canonical == "background":
             self._handle_background_command(cmd_original)
         elif canonical == "queue":

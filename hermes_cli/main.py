@@ -1943,7 +1943,12 @@ def _launch_tui(
         prefix="hermes-tui-active-session-", suffix=".json"
     )
     os.close(active_session_fd)
+    relaunch_fd, relaunch_file = tempfile.mkstemp(
+        prefix="hermes-tui-relaunch-", suffix=".json"
+    )
+    os.close(relaunch_fd)
     env["HERMES_TUI_ACTIVE_SESSION_FILE"] = active_session_file
+    env["HERMES_TUI_RELAUNCH_FILE"] = relaunch_file
     env["HERMES_PYTHON_SRC_ROOT"] = os.environ.get(
         "HERMES_PYTHON_SRC_ROOT", str(PROJECT_ROOT)
     )
@@ -2072,6 +2077,36 @@ def _launch_tui(
         print("⚕ Launching update...")
         print()
         relaunch(["update"], preserve_inherited=False)
+
+    # Exit code 43 = the TUI requested a same-terminal profile handoff (for
+    # example `/agents morpheus`).  The slash worker wrote the launch spec into
+    # HERMES_TUI_RELAUNCH_FILE; replace the Python wrapper process so no new
+    # iTerm window/tab is created.
+    if code == 43:
+        try:
+            data = json.loads(Path(relaunch_file).read_text(encoding="utf-8"))
+            argv = [str(x) for x in data.get("argv") or []]
+            if not argv:
+                raise ValueError("empty relaunch argv")
+            exec_env = os.environ.copy()
+            exec_env.update({str(k): str(v) for k, v in (data.get("env") or {}).items()})
+            # Do not leak the old handoff file into the newly launched TUI; the
+            # next wrapper invocation will allocate its own fresh path.
+            exec_env.pop("HERMES_TUI_RELAUNCH_FILE", None)
+            cwd = str(data.get("cwd") or os.getcwd())
+            try:
+                os.chdir(cwd)
+            except Exception:
+                pass
+            os.execvpe(argv[0], argv, exec_env)
+        except Exception as exc:
+            print(f"✗ Failed to relaunch selected agent in current terminal: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    try:
+        os.unlink(relaunch_file)
+    except OSError:
+        pass
 
     sys.exit(code)
 

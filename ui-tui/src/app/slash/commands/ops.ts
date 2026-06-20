@@ -285,14 +285,19 @@ export const opsCommands: SlashCommand[] = [
 
   {
     aliases: ['tasks'],
-    help: 'open the spawn-tree dashboard (live audit + kill/pause controls)',
+    help: 'list/select Hermes profile agents; /tasks overlay still opens spawn-tree audit',
     name: 'agents',
-    run: (arg, ctx) => {
+    run: (arg, ctx, cmd) => {
       const sub = arg.trim().toLowerCase()
+      const invoked = cmd.trim().split(/\s+/, 1)[0]?.toLowerCase()
+
+      if (invoked === '/tasks') {
+        patchOverlayState({ agents: true, agentsInitialHistoryIndex: 0 })
+        return
+      }
 
       // Stay compatible with the gateway `/agents [pause|resume|status]` CLI —
-      // explicit subcommands skip the overlay and act directly so scripts and
-      // multi-step flows can drive it without entering interactive mode.
+      // explicit delegation subcommands skip the profile selector.
       if (sub === 'pause' || sub === 'resume' || sub === 'unpause') {
         const paused = sub === 'pause'
         ctx.gateway.gw
@@ -315,7 +320,31 @@ export const opsCommands: SlashCommand[] = [
         return
       }
 
-      patchOverlayState({ agents: true, agentsInitialHistoryIndex: 0 })
+      // Restore the native profile-agent selector path: /agents lists named
+      // Hermes agents, and /agents <name|number> opens/attaches that agent in
+      // iTerm.  The spawn-tree audit overlay remains available through /tasks.
+      ctx.gateway.gw
+        .request<SlashExecResponse>('slash.exec', { command: cmd.slice(1), session_id: ctx.sid })
+        .then(r => {
+          if (ctx.stale()) {
+            return
+          }
+
+          const body = r?.output || '/agents: no output'
+          const formatted = r?.warning ? `warning: ${r.warning}\n${body}` : body
+          if (formatted.includes('__HERMES_TUI_RELAUNCH_REQUESTED__')) {
+            const clean = formatted.replace(/\n?__HERMES_TUI_RELAUNCH_REQUESTED__\n?/g, '').trim()
+            if (clean) {
+              ctx.transcript.sys(clean)
+            }
+            setTimeout(() => process.exit(43), 50).unref?.()
+            return
+          }
+          const long = formatted.length > 180 || formatted.split('\n').filter(Boolean).length > 3
+
+          long ? ctx.transcript.page(formatted, 'Hermes Agents') : ctx.transcript.sys(formatted)
+        })
+        .catch(ctx.guardedErr)
     }
   },
 
