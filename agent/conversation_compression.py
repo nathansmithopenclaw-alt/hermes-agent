@@ -898,18 +898,47 @@ def try_shrink_image_parts_in_messages(
             logger.warning("image-shrink recovery: re-encode failed — %s", exc)
             return None, triggered_by is not None
 
-    for msg in api_messages:
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        for part in content:
-            if not isinstance(part, dict):
-                continue
-            ptype = part.get("type")
-            if ptype not in {"image_url", "input_image"}:
-                continue
+    def _shrink_anthropic_image_block(part: dict) -> bool:
+        """Shrink Anthropic-native image blocks in-place when oversized.
+
+        Anthropic tool results can contain nested content blocks like:
+        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}
+        which are not OpenAI-style data URLs. This is the shape Anthropic
+        rejects as ``tool_result.content.N.image.source.base64`` when a
+        screenshot exceeds its 5 MB per-image ceiling.
+        """
+        if part.get("type") != "image":
+            return False
+        source = part.get("source")
+        if not isinstance(source, dict) or source.get("type") != "base64":
+            return False
+        data = source.get("data")
+        if not isinstance(data, str) or len(data) <= target_bytes:
+            return False
+        media_type = source.get("media_type") or source.get("mime_type") or "image/png"
+        # Upstream's _shrink_data_url returns a 2-tuple (resized_url, unshrinkable).
+        resized, _unshrinkable = _shrink_data_url(f"data:{media_type};base64,{data}")
+        if not resized:
+            return False
+        header, _, resized_data = resized.partition(",")
+        resized_media_type = media_type
+        if header.startswith("data:"):
+            resized_media_type = header[len("data:"):].split(";", 1)[0] or media_type
+        source["media_type"] = resized_media_type
+        source["data"] = resized_data
+        return True
+
+    def _walk_and_shrink(part: Any) -> None:
+        nonlocal changed_count, unshrinkable_oversized
+        if isinstance(part, list):
+            for item in part:
+                _walk_and_shrink(item)
+            return
+        if not isinstance(part, dict):
+            return
+
+        ptype = part.get("type")
+        if ptype in {"image_url", "input_image"}:
             image_value = part.get("image_url")
             # OpenAI chat.completions: {"image_url": {"url": "data:..."}}
             # OpenAI Responses: {"image_url": "data:..."}
@@ -928,6 +957,20 @@ def try_shrink_image_parts_in_messages(
                     changed_count += 1
                 elif unshrinkable:
                     unshrinkable_oversized += 1
+        elif _shrink_anthropic_image_block(part):
+            changed_count += 1
+
+        # Tool results (and some provider adapters) can nest image blocks under
+        # a ``content`` list. Walk recursively so recovery covers provider-native
+        # shapes instead of only top-level user image parts.
+        inner = part.get("content")
+        if isinstance(inner, list):
+            _walk_and_shrink(inner)
+
+    for msg in api_messages:
+        if not isinstance(msg, dict):
+            continue
+        _walk_and_shrink(msg.get("content"))
 
     if changed_count:
         logger.info(

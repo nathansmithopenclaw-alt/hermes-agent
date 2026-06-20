@@ -308,6 +308,44 @@ class TestShrinkImagePartsHelper:
         assert msgs[0]["content"][1]["image_url"]["url"] == shrunk
         assert msgs[0]["content"][2]["image_url"]["url"] == shrunk
 
+
+    def test_oversized_anthropic_tool_result_image_rewritten(self, monkeypatch):
+        """Anthropic tool_result shape: nested {type:image, source:{base64}}."""
+        agent = _make_agent()
+        oversized_url = _big_png_data_url(5000)
+        _, _, oversized_data = oversized_url.partition(",")
+        shrunk = "data:image/jpeg;base64," + "D" * 1000
+
+        monkeypatch.setattr(
+            "tools.vision_tools._resize_image_for_vision",
+            lambda *a, **kw: shrunk,
+            raising=False,
+        )
+
+        msgs = [{
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_test",
+                "content": [
+                    {"type": "text", "text": "screenshot"},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": oversized_data,
+                        },
+                    },
+                ],
+            }],
+        }]
+        changed = agent._try_shrink_image_parts_in_messages(msgs)
+        assert changed is True
+        source = msgs[0]["content"][0]["content"][1]["source"]
+        assert source["media_type"] == "image/jpeg"
+        assert source["data"] == "D" * 1000
+
     def test_http_url_images_not_touched(self, monkeypatch):
         """Only data: URLs are candidates — http URLs are server-fetched."""
         agent = _make_agent()
