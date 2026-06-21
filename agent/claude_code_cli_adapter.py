@@ -503,9 +503,22 @@ def create_chat_completion(**kwargs: Any) -> SimpleNamespace:
         mcp_tool_names=mcp_tool_names,
     )
     claude_config_dir = str(kwargs.get("claude_config_dir") or os.getenv("CLAUDE_CONFIG_DIR") or "").strip()
-    env = None
+    # The claude CLI authenticates natively via its own Max-plan OAuth and must
+    # reach api.anthropic.com directly. The Hermes runtime exports ANTHROPIC_BASE_URL
+    # (the claude-sub-proxy at :8787) + ANTHROPIC_* keys for the *anthropic* provider;
+    # if the spawned claude subprocess inherits them it redirects its OWN API calls
+    # into the proxy and 404s on every model (apiKeySource=none -> "model may not
+    # exist or you may not have access"). Strip them so claude uses native
+    # subscription auth, which also preserves the plan-lane / no-overage invariant.
+    env = os.environ.copy()
+    for _redirect_var in (
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_TOKEN",
+        "ANTHROPIC_AUTH_TOKEN",
+    ):
+        env.pop(_redirect_var, None)
     if claude_config_dir:
-        env = os.environ.copy()
         env["CLAUDE_CONFIG_DIR"] = claude_config_dir
     try:
         completed = subprocess.run(
