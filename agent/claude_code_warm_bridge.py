@@ -285,6 +285,23 @@ def build_app(registry: WarmRegistry, grants: GrantStore, admin_token: str):
     )
 
 
+def _warm_loop(registry: WarmRegistry, *, attempts: int = 5, base_delay: float = 5.0) -> None:
+    """Warm the registry with retry/backoff; leaves ready=False if it never succeeds."""
+    import time
+
+    for i in range(1, attempts + 1):
+        try:
+            registry.warm()
+            return
+        except Exception as exc:  # pragma: no cover - failure modes vary by env
+            logger.warning("warm bridge: warm attempt %d/%d failed: %s", i, attempts, exc)
+            time.sleep(min(base_delay * i, 60.0))
+    logger.error(
+        "warm bridge: registry never warmed after %d attempts; serving stdio-fallback only",
+        attempts,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the Hermes claude_code_cli warm MCP bridge.")
     parser.add_argument("--host", default=os.getenv("HERMES_CC_BRIDGE_HOST", DEFAULT_HOST))
@@ -316,11 +333,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     registry = WarmRegistry()
-    registry.warm()
     grants = GrantStore()
     app = build_app(registry, grants, admin_token)
 
-    logger.info("warm bridge listening on http://%s:%d (tools=%d)", args.host, args.port, registry.count())
+    # Warm in the background so the port binds immediately. Until the registry is
+    # ready, /health reports ready:false and /grant returns 503, so the adapter
+    # transparently uses the stdio bridge. A slow warm (e.g. ~20s discovery under
+    # heavy system load) or a transient failure therefore never blocks the port
+    # or the runtime — it only delays when the warm bridge starts being used.
+    import threading
+
+    threading.Thread(target=_warm_loop, args=(registry,), name="cc-bridge-warm", daemon=True).start()
+
+    logger.info("warm bridge listening on http://%s:%d (warming in background)", args.host, args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
 
