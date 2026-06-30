@@ -80,13 +80,70 @@ def claude_mcp_tool_names(tool_names: Iterable[str], *, server_name: str = SERVE
     return [mcp_tool_name(name, server_name=server_name) for name in tool_names]
 
 
+# The parent claude_code_cli adapter already holds the exact OpenAI-style schema
+# for every allowed tool. It writes them to this sidecar file and points us at it
+# so tools/list can be served WITHOUT re-running the full Hermes tool discovery
+# (heavy import + external MCP spawn) in this short-lived child. That discovery
+# took ~17-29s — long enough that Claude Code's per-turn MCP startup window
+# elapsed and the model ran with ZERO Hermes tools (only its always-on built-ins
+# survived). See claude_code_cli_adapter.write_runtime_mcp_schemas.
+SCHEMAS_FILE_ENV = "HERMES_CLAUDE_CODE_MCP_SCHEMAS_FILE"
+
+
+def schema_map_from_schemas(tools: Iterable[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """Build {name: openai-function-schema} from OpenAI-style tool schemas."""
+    out: dict[str, dict[str, Any]] = {}
+    for tool in tools or []:
+        fn = _openai_function(tool)
+        if not fn:
+            continue
+        name = str(fn.get("name") or "").strip()
+        if name and name not in out:
+            out[name] = fn
+    return out
+
+
+def _load_provided_schemas() -> dict[str, dict[str, Any]] | None:
+    """Load parent-provided tool schemas from the sidecar file, if configured."""
+    path = (os.getenv(SCHEMAS_FILE_ENV) or "").strip()
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:  # pragma: no cover - availability varies by env
+        logger.warning(
+            "Claude Code runtime MCP schema sidecar unreadable (%s); "
+            "falling back to live discovery: %s",
+            path,
+            exc,
+        )
+        return None
+    if not isinstance(data, dict):
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for name, fn in data.items():
+        if isinstance(fn, dict) and fn.get("name"):
+            out[str(name)] = fn
+    return out or None
+
+
 def _schema_by_name(allowed_tools: Iterable[str]) -> dict[str, dict[str, Any]]:
-    # Runtime MCP runs in a fresh child process, not the parent Hermes CLI
-    # process. Built-in tools are registered by model_tools import, but external
-    # configured MCP servers (e.g. Smith Crafts local MCP) are discovered by
-    # entry points explicitly to avoid slow import-time side effects. Do that
-    # same explicit discovery here so Claude Code can call the exact MCP tools
-    # visible to the parent profile.
+    allowed = set(parse_allowed_tools(allowed_tools))
+
+    # Fast path: serve from the parent-provided sidecar schemas so tools/list is
+    # near-instant and the Hermes MCP server connects within Claude Code's
+    # per-turn startup window.
+    provided = _load_provided_schemas()
+    if provided is not None:
+        return {name: spec for name, spec in provided.items() if name in allowed}
+
+    # Fallback (no sidecar): discover from the live registry. Runtime MCP runs in
+    # a fresh child process, not the parent Hermes CLI process. Built-in tools are
+    # registered by model_tools import, but external configured MCP servers (e.g.
+    # Smith Crafts local MCP) are discovered by entry points explicitly to avoid
+    # slow import-time side effects. Do that same explicit discovery here so
+    # Claude Code can call the exact MCP tools visible to the parent profile.
     try:
         from tools.mcp_tool import discover_mcp_tools
         discover_mcp_tools()
@@ -95,7 +152,6 @@ def _schema_by_name(allowed_tools: Iterable[str]) -> dict[str, dict[str, Any]]:
 
     from model_tools import get_tool_definitions
 
-    allowed = set(parse_allowed_tools(allowed_tools))
     definitions = get_tool_definitions(quiet_mode=True) or []
     schemas: dict[str, dict[str, Any]] = {}
     for definition in definitions:
@@ -152,6 +208,39 @@ def dispatch_tool(
         user_task=user_task,
         enabled_tools=allowed,
     )
+
+
+def _prewarm_dispatch_registry() -> None:
+    """Warm the heavy dispatch imports in the background.
+
+    tools/list is served from the sidecar schemas, but the first actual tool
+    *call* still imports model_tools + discovers external MCP servers (~17-29s
+    cold). Warming that here — while the model reads context before its first
+    tool call — keeps the first dispatch responsive. Fully guarded: failures only
+    log, and discovery writes nothing to our stdout (the JSON-RPC stream).
+    """
+    try:
+        import time as _time
+
+        try:
+            _delay = float(os.getenv("HERMES_CLAUDE_CODE_MCP_PREWARM_DELAY", "1.5"))
+        except ValueError:
+            _delay = 1.5
+        if _delay > 0:
+            _time.sleep(_delay)
+
+        from tools.mcp_tool import discover_mcp_tools
+        try:
+            discover_mcp_tools()
+        except Exception:  # pragma: no cover - availability varies by env
+            pass
+        from model_tools import get_tool_definitions
+        try:
+            get_tool_definitions(quiet_mode=True)
+        except Exception:  # pragma: no cover - availability varies by env
+            pass
+    except Exception as exc:  # pragma: no cover - availability varies by env
+        logger.warning("Claude Code runtime MCP prewarm failed: %s", exc)
 
 
 def create_server(allowed_tools: Iterable[str], *, task_id: str | None = None, user_task: str | None = None) -> Any:
@@ -233,6 +322,16 @@ def main(argv: list[str] | None = None) -> int:
     if not allowed:
         sys.stderr.write("Claude Code Hermes runtime MCP server refused empty allowlist.\n")
         return 2
+
+    if (os.getenv("HERMES_CLAUDE_CODE_MCP_PREWARM", "1").strip().lower()
+            not in {"0", "false", "no", "off"}):
+        import threading
+
+        threading.Thread(
+            target=_prewarm_dispatch_registry,
+            name="cc-mcp-prewarm",
+            daemon=True,
+        ).start()
 
     try:
         asyncio.run(run_stdio_server(allowed, task_id=args.task_id or None, user_task=None))

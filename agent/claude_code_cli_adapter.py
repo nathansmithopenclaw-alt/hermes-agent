@@ -200,7 +200,7 @@ def build_argv(
     return argv
 
 
-def build_runtime_mcp_entry(allowed_tool_names: list[str]) -> dict[str, Any]:
+def build_runtime_mcp_entry(allowed_tool_names: list[str], *, schemas_path: str = "") -> dict[str, Any]:
     """Build the Claude Code MCP stdio entry for this Hermes checkout."""
     repo_root = str(Path(__file__).resolve().parent.parent)
     existing_pythonpath = os.environ.get("PYTHONPATH", "")
@@ -214,6 +214,12 @@ def build_runtime_mcp_entry(allowed_tool_names: list[str]) -> dict[str, Any]:
     hermes_home = os.environ.get("HERMES_HOME")
     if hermes_home:
         env["HERMES_HOME"] = hermes_home
+    # Point the child at the parent-provided schemas so it serves tools/list
+    # without re-running the slow full Hermes tool discovery — otherwise the MCP
+    # server stays "pending" past Claude Code's startup window and ZERO Hermes
+    # tools reach the model.
+    if schemas_path:
+        env["HERMES_CLAUDE_CODE_MCP_SCHEMAS_FILE"] = schemas_path
 
     return {
         "command": sys.executable,
@@ -227,9 +233,28 @@ def build_runtime_mcp_entry(allowed_tool_names: list[str]) -> dict[str, Any]:
     }
 
 
-def write_runtime_mcp_config(allowed_tool_names: list[str]) -> str:
+def write_runtime_mcp_schemas(allowed_tool_names: list[str], tools: list[dict[str, Any]] | None) -> str:
+    """Write the OpenAI-style schemas for the allowed tools to a sidecar file.
+
+    The runtime MCP child reads this instead of re-discovering the full Hermes
+    tool registry, so tools/list returns well within Claude Code's per-turn MCP
+    startup window. The parent already holds these exact schemas (they are the
+    source of the allowlist), so this is ground-truth, not a re-derivation.
+    """
+    from agent.claude_code_runtime_mcp import schema_map_from_schemas
+
+    allowed = set(allowed_tool_names or [])
+    full = schema_map_from_schemas(tools or [])
+    payload = {name: spec for name, spec in full.items() if name in allowed}
+    fd, path = tempfile.mkstemp(prefix="hermes-claude-code-mcp-schemas-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    return path
+
+
+def write_runtime_mcp_config(allowed_tool_names: list[str], *, schemas_path: str = "") -> str:
     """Write a per-run Claude MCP config and return its path."""
-    payload = {"mcpServers": {"hermes": build_runtime_mcp_entry(allowed_tool_names)}}
+    payload = {"mcpServers": {"hermes": build_runtime_mcp_entry(allowed_tool_names, schemas_path=schemas_path)}}
     fd, path = tempfile.mkstemp(prefix="hermes-claude-code-mcp-", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(payload, f)
@@ -480,6 +505,7 @@ def create_chat_completion(**kwargs: Any) -> SimpleNamespace:
         default=False,
     )
     mcp_config_path = ""
+    mcp_schemas_path = ""
     mcp_tool_names: list[str] = []
     allowed_tool_names: list[str] = []
     raw_tools = kwargs.get("tools") or []
@@ -491,7 +517,8 @@ def create_chat_completion(**kwargs: Any) -> SimpleNamespace:
 
         allowed_tool_names = supported_tool_names_from_schemas(raw_tools)
         if allowed_tool_names:
-            mcp_config_path = write_runtime_mcp_config(allowed_tool_names)
+            mcp_schemas_path = write_runtime_mcp_schemas(allowed_tool_names, raw_tools)
+            mcp_config_path = write_runtime_mcp_config(allowed_tool_names, schemas_path=mcp_schemas_path)
             mcp_tool_names = claude_mcp_tool_names(allowed_tool_names)
 
     argv = build_argv(
@@ -533,11 +560,12 @@ def create_chat_completion(**kwargs: Any) -> SimpleNamespace:
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"Claude Code CLI timed out after {timeout:.0f}s") from exc
     finally:
-        if mcp_config_path:
-            try:
-                os.unlink(mcp_config_path)
-            except OSError:
-                pass
+        for _tmp in (mcp_config_path, mcp_schemas_path):
+            if _tmp:
+                try:
+                    os.unlink(_tmp)
+                except OSError:
+                    pass
 
     if completed.returncode != 0:
         stderr = _redacted_excerpt(completed.stderr or "")
