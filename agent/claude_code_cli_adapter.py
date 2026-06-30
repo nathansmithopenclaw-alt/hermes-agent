@@ -252,13 +252,89 @@ def write_runtime_mcp_schemas(allowed_tool_names: list[str], tools: list[dict[st
     return path
 
 
-def write_runtime_mcp_config(allowed_tool_names: list[str], *, schemas_path: str = "") -> str:
-    """Write a per-run Claude MCP config and return its path."""
-    payload = {"mcpServers": {"hermes": build_runtime_mcp_entry(allowed_tool_names, schemas_path=schemas_path)}}
+def _write_temp_mcp_config(payload: dict[str, Any]) -> str:
     fd, path = tempfile.mkstemp(prefix="hermes-claude-code-mcp-", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(payload, f)
     return path
+
+
+def write_runtime_mcp_config(allowed_tool_names: list[str], *, schemas_path: str = "") -> str:
+    """Write a per-run Claude MCP config and return its path."""
+    payload = {"mcpServers": {"hermes": build_runtime_mcp_entry(allowed_tool_names, schemas_path=schemas_path)}}
+    return _write_temp_mcp_config(payload)
+
+
+def _read_bridge_endpoint() -> dict[str, Any] | None:
+    try:
+        from agent.claude_code_warm_bridge import endpoint_path
+
+        path = endpoint_path()
+        if not path.exists():
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def build_warm_bridge_config(
+    allowed_tool_names: list[str], *, task_id: str | None = None, user_task: str | None = None
+) -> dict[str, Any] | None:
+    """Return an HTTP mcp-config from the persistent warm bridge, or None.
+
+    Opt-in via HERMES_CLAUDE_CODE_WARM_BRIDGE. Returns None — so the caller falls
+    back to the per-run stdio bridge — when the feature is disabled, the daemon is
+    down or not yet warm, or grant registration fails. Never raises: the stdio
+    path is always a safe fallback.
+    """
+    if not _env_flag("HERMES_CLAUDE_CODE_WARM_BRIDGE", default=False):
+        return None
+    endpoint = _read_bridge_endpoint()
+    if not endpoint:
+        return None
+    host = endpoint.get("host") or "127.0.0.1"
+    port = int(endpoint.get("port") or 0)
+    admin = endpoint.get("admin_token") or ""
+    mcp_path = endpoint.get("mcp_path") or "/mcp"
+    if not port or not admin:
+        return None
+    base = f"http://{host}:{port}"
+
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=2) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        if not health.get("ready"):
+            return None
+        body = json.dumps(
+            {"allowed_tools": list(allowed_tool_names), "task_id": task_id, "user_task": user_task}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/grant",
+            data=body,
+            method="POST",
+            headers={"content-type": "application/json", "authorization": f"Bearer {admin}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            grant = json.loads(resp.read().decode("utf-8"))
+        token = grant.get("token")
+        if not token:
+            return None
+    except Exception:
+        return None
+
+    return {
+        "mcpServers": {
+            "hermes": {
+                "type": "http",
+                "url": f"{base}{mcp_path}",
+                "headers": {"Authorization": f"Bearer {token}"},
+            }
+        }
+    }
 
 
 def build_kwargs(
@@ -517,9 +593,16 @@ def create_chat_completion(**kwargs: Any) -> SimpleNamespace:
 
         allowed_tool_names = supported_tool_names_from_schemas(raw_tools)
         if allowed_tool_names:
-            mcp_schemas_path = write_runtime_mcp_schemas(allowed_tool_names, raw_tools)
-            mcp_config_path = write_runtime_mcp_config(allowed_tool_names, schemas_path=mcp_schemas_path)
             mcp_tool_names = claude_mcp_tool_names(allowed_tool_names)
+            # Prefer the persistent warm bridge (connected-at-init, warm dispatch)
+            # when enabled and reachable; otherwise fall back to the per-run stdio
+            # bridge served from the schema sidecar.
+            warm_cfg = build_warm_bridge_config(allowed_tool_names)
+            if warm_cfg is not None:
+                mcp_config_path = _write_temp_mcp_config(warm_cfg)
+            else:
+                mcp_schemas_path = write_runtime_mcp_schemas(allowed_tool_names, raw_tools)
+                mcp_config_path = write_runtime_mcp_config(allowed_tool_names, schemas_path=mcp_schemas_path)
 
     argv = build_argv(
         claude_bin=claude_bin,

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.smithcrafts.hermes-cc-bridge</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/titusclaw/.hermes/hermes-agent/venv/bin/python</string>
+        <string>-m</string>
+        <string>agent.claude_code_warm_bridge</string>
+        <string>--port</string>
+        <string>8765</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/titusclaw/.hermes/hermes-agent</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HERMES_HOME</key>
+        <string>/Users/titusclaw/.hermes</string>
+        <key>PYTHONPATH</key>
+        <string>/Users/titusclaw/.hermes/hermes-agent</string>
+        <key>HERMES_QUIET</key>
+        <string>1</string>
+        <key>HERMES_REDACT_SECRETS</key>
+        <string>true</string>
+        <key>HERMES_CC_BRIDGE_HOST</key>
+        <string>127.0.0.1</string>
+        <key>HERMES_CC_BRIDGE_PORT</key>
+        <string>8765</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <!-- discover_mcp_tools() spawns the node-based smith-crafts-local MCP; LaunchAgents get a
+             minimal PATH, so include node + homebrew explicitly. -->
+        <key>PATH</key>
+        <string>/Users/titusclaw/.nvm/versions/node/v22.22.1/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/titusclaw/.hermes/logs/hermes-cc-bridge.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/titusclaw/.hermes/logs/hermes-cc-bridge.error.log</string>
+</dict>
+</plist>
