@@ -77,6 +77,10 @@ class TestResolveToolset:
     def test_unknown_toolset_returns_empty(self):
         assert resolve_toolset("nonexistent") == []
 
+    def test_legacy_messaging_toolset_is_empty_marker(self):
+        assert validate_toolset("messaging") is True
+        assert resolve_toolset("messaging") == []
+
     def test_plugin_toolset_uses_registry_snapshot(self, monkeypatch):
         reg = ToolRegistry()
         reg.register(

@@ -186,7 +186,17 @@ TOOLSETS = {
         "tools": ["cronjob"],
         "includes": []
     },
-    
+
+    "messaging": {
+        # Back-compat/control-plane toolset. Older configs may still list the
+        # bare "messaging" toolset and cron still disables it as an interactive
+        # surface. Agent-callable outbound delivery was intentionally removed;
+        # keep this recognized but empty so upgrades do not warn or re-expose
+        # send_message.
+        "description": "Messaging surface compatibility marker - outbound delivery is handled outside the agent loop",
+        "tools": [],
+        "includes": []
+    },
 
     "file": {
         "description": "File manipulation tools: read, write, patch (with fuzzy matching), and search (content + files)",
