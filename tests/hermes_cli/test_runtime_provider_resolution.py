@@ -95,6 +95,65 @@ def test_resolve_runtime_provider_anthropic_explicit_override_skips_pool(monkeyp
     assert resolved.get("credential_pool") is None
 
 
+def test_resolve_runtime_provider_claude_code_uses_configured_local_proxy(monkeypatch):
+    def _unexpected_pool(provider):
+        raise AssertionError(f"load_pool should not be called for {provider}")
+
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "claude-code")
+    monkeypatch.setattr(
+        rp,
+        "_get_model_config",
+        lambda: {
+            "provider": "claude-code",
+            "default": "claude-opus-4-8",
+            "base_url": "http://127.0.0.1:8787",
+        },
+    )
+    monkeypatch.setattr(rp, "load_pool", _unexpected_pool)
+
+    resolved = rp.resolve_runtime_provider(requested="claude-code")
+
+    assert resolved["provider"] == "claude-code"
+    assert resolved["api_mode"] == "anthropic_messages"
+    assert resolved["base_url"] == "http://127.0.0.1:8787"
+    assert resolved["api_key"] == "claude-code-subscription-proxy"
+    assert resolved["source"] == "config"
+
+
+def test_resolve_runtime_provider_claude_code_explicit_local_proxy(monkeypatch):
+    def _unexpected_pool(provider):
+        raise AssertionError(f"load_pool should not be called for {provider}")
+
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "claude-code")
+    monkeypatch.setattr(rp, "_get_model_config", lambda: {"provider": "claude-code"})
+    monkeypatch.setattr(rp, "load_pool", _unexpected_pool)
+
+    resolved = rp.resolve_runtime_provider(
+        requested="claude-code",
+        explicit_base_url="http://localhost:8787/",
+    )
+
+    assert resolved["provider"] == "claude-code"
+    assert resolved["api_mode"] == "anthropic_messages"
+    assert resolved["base_url"] == "http://localhost:8787"
+    assert resolved["api_key"] == "claude-code-subscription-proxy"
+    assert resolved["source"] == "explicit"
+
+
+def test_resolve_runtime_provider_claude_code_without_proxy_stays_direct_cli(monkeypatch):
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "claude-code")
+    monkeypatch.setattr(rp, "_get_model_config", lambda: {"provider": "claude-code"})
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
+
+    resolved = rp.resolve_runtime_provider(requested="claude-code")
+
+    assert resolved["provider"] == "claude-code"
+    assert resolved["api_mode"] == "claude_code_cli"
+    assert resolved["base_url"] == "claude-code-cli://local"
+    assert resolved["api_key"] == "***"
+    assert resolved["source"] == "claude-code-cli"
+
+
 def test_resolve_runtime_provider_falls_back_when_pool_empty(monkeypatch):
     class _Pool:
         def has_credentials(self):
@@ -152,6 +211,7 @@ def test_resolve_runtime_provider_codex(monkeypatch):
 
 def test_resolve_runtime_provider_qwen_oauth(monkeypatch):
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
     monkeypatch.setattr(
         rp,
         "resolve_qwen_runtime_credentials",
@@ -212,6 +272,7 @@ def test_qwen_oauth_auto_fallthrough_on_auth_failure(monkeypatch):
     from hermes_cli.auth import AuthError
 
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
     monkeypatch.setattr(
         rp,
         "resolve_qwen_runtime_credentials",

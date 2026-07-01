@@ -1095,9 +1095,12 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
     auth resolution and client construction — no duplicated provider→key
     mappings.
     """
-    if getattr(agent, "api_mode", None) == "claude_code_cli":
+    if (
+        getattr(agent, "api_mode", None) == "claude_code_cli"
+        or getattr(agent, "provider", None) in {"claude-code", "claude_code_cli"}
+    ):
         logging.warning(
-            "Fallback disabled for claude_code_cli runtime; preserving plan-lane/no-overage invariant."
+            "Fallback disabled for Claude Code plan-lane runtime; preserving no-overage invariant."
         )
         return False
 

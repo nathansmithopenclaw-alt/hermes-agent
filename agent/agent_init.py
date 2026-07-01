@@ -92,6 +92,30 @@ def _normalized_custom_base_url(value: Any) -> str:
     return value.strip().rstrip("/")
 
 
+def _is_claude_code_subscription_proxy_url(value: Any) -> bool:
+    """Return True for the local Anthropic-compatible Claude Code proxy.
+
+    ``provider: claude-code`` without a URL still means the direct CLI adapter.
+    With a local HTTP(S) URL, it means the Smith Crafts plan-lane proxy that
+    speaks Anthropic Messages while shelling out to the official ``claude`` CLI.
+    That path preserves Hermes' own tool loop, usage accounting, wake events,
+    and background review hooks.
+    """
+    if not isinstance(value, str):
+        return False
+    raw = value.strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
 def _custom_provider_model_matches(agent_model: str, entry: Dict[str, Any]) -> bool:
     provider_model = str(entry.get("model", "") or "").strip().lower()
     if not provider_model:
@@ -315,6 +339,11 @@ def init_agent(
     agent.acp_args = list(acp_args or args or [])
     if api_mode in {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse", "codex_app_server", "claude_code_cli"}:
         agent.api_mode = api_mode
+    elif (
+        agent.provider in {"claude-code", "claude_code_cli"}
+        and _is_claude_code_subscription_proxy_url(base_url)
+    ):
+        agent.api_mode = "anthropic_messages"
     elif agent.provider in {"claude-code", "claude_code_cli"}:
         agent.api_mode = "claude_code_cli"
     elif agent.provider == "openai-codex":
@@ -660,7 +689,16 @@ def init_agent(
             # Other anthropic_messages providers (MiniMax, Alibaba, etc.) must use their own API key.
             # Falling back would send Anthropic credentials to third-party endpoints (Fixes #1739, #minimax-401).
             _is_native_anthropic = agent.provider == "anthropic"
+            _is_claude_code_proxy = (
+                agent.provider in {"claude-code", "claude_code_cli"}
+                and _is_claude_code_subscription_proxy_url(base_url)
+            )
             effective_key = (api_key or resolve_anthropic_token() or "") if _is_native_anthropic else (api_key or "")
+            if _is_claude_code_proxy and not effective_key:
+                # The local proxy ignores SDK auth and performs subscription
+                # auth inside the spawned official `claude` process. The
+                # Anthropic SDK still requires a non-empty placeholder.
+                effective_key = "claude-code-subscription-proxy"
 
             # MiniMax OAuth issues short-lived (~15-min) access tokens. The
             # Anthropic SDK caches ``api_key`` as a static string at client

@@ -506,6 +506,20 @@ def is_aggregator(provider: str) -> bool:
     return pdef.is_aggregator if pdef else False
 
 
+def is_claude_code_subscription_proxy(provider: str, base_url: str = "") -> bool:
+    """Return True for Claude Code routed through the local plan-lane proxy."""
+    provider_norm = normalize_provider(provider or "")
+    if provider_norm != "claude-code":
+        return False
+    raw = str(base_url or "").strip()
+    if not raw:
+        return False
+    lowered = raw.lower()
+    if not lowered.startswith(("http://", "https://")):
+        return False
+    return base_url_hostname(raw) in {"127.0.0.1", "localhost", "::1"}
+
+
 def determine_api_mode(provider: str, base_url: str = "") -> str:
     """Determine the API mode (wire protocol) for a provider/endpoint.
 
@@ -514,6 +528,9 @@ def determine_api_mode(provider: str, base_url: str = "") -> str:
       2. URL heuristics for unknown / custom providers.
       3. Default: 'chat_completions'.
     """
+    if is_claude_code_subscription_proxy(provider, base_url):
+        return "anthropic_messages"
+
     pdef = get_provider(provider)
     if pdef is not None:
         # Even for known providers, check URL heuristics for special endpoints

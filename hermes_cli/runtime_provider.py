@@ -58,6 +58,43 @@ def _loopback_hostname(host: str) -> bool:
     return h in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 
 
+def _is_claude_code_subscription_proxy_url(value: str) -> bool:
+    """Return True for the local Anthropic-compatible Claude Code plan proxy."""
+    url = (value or "").strip()
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    return _loopback_hostname(parsed.hostname or "")
+
+
+def _claude_code_runtime(
+    *,
+    base_url: str = "",
+    source: str,
+    requested_provider: str,
+) -> Dict[str, Any]:
+    clean_base_url = (base_url or "").strip().rstrip("/")
+    if _is_claude_code_subscription_proxy_url(clean_base_url):
+        return {
+            "provider": "claude-code",
+            "api_mode": "anthropic_messages",
+            "base_url": clean_base_url,
+            "api_key": "claude-code-subscription-proxy",
+            "source": source,
+            "requested_provider": requested_provider,
+        }
+    return {
+        "provider": "claude-code",
+        "api_mode": "claude_code_cli",
+        "base_url": "claude-code-cli://local",
+        "api_key": "***",
+        "source": "claude-code-cli",
+        "requested_provider": requested_provider,
+    }
+
+
 def _config_base_url_trustworthy_for_bare_custom(cfg_base_url: str, cfg_provider: str) -> bool:
     """Decide whether ``model.base_url`` may back bare ``custom`` runtime resolution.
 
@@ -1274,14 +1311,15 @@ def _resolve_explicit_runtime(
         }
 
     if provider == "claude-code":
-        return {
-            "provider": "claude-code",
-            "api_mode": "claude_code_cli",
-            "base_url": "claude-code-cli://local",
-            "api_key": "***",
-            "source": "explicit",
-            "requested_provider": requested_provider,
-        }
+        cfg_base_url = ""
+        cfg_provider = str(model_cfg.get("provider") or "").strip().lower()
+        if cfg_provider == "claude-code":
+            cfg_base_url = str(model_cfg.get("base_url") or "").strip().rstrip("/")
+        return _claude_code_runtime(
+            base_url=explicit_base_url or cfg_base_url,
+            source="explicit",
+            requested_provider=requested_provider,
+        )
 
     if provider == "openai-codex":
         base_url = explicit_base_url or DEFAULT_CODEX_BASE_URL
@@ -1727,14 +1765,15 @@ def resolve_runtime_provider(
         }
 
     if provider == "claude-code":
-        return {
-            "provider": "claude-code",
-            "api_mode": "claude_code_cli",
-            "base_url": "claude-code-cli://local",
-            "api_key": "***",
-            "source": "claude-code-cli",
-            "requested_provider": requested_provider,
-        }
+        cfg_base_url = ""
+        cfg_provider = str(model_cfg.get("provider") or "").strip().lower()
+        if cfg_provider == "claude-code":
+            cfg_base_url = (model_cfg.get("base_url") or "").strip().rstrip("/")
+        return _claude_code_runtime(
+            base_url=cfg_base_url,
+            source="config",
+            requested_provider=requested_provider,
+        )
 
     # AWS Bedrock (native Converse API via boto3)
     if provider == "bedrock":

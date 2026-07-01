@@ -1550,7 +1550,12 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
             # Other anthropic_messages providers (MiniMax, Alibaba, etc.) must use their own
             # API key — falling back would send Anthropic credentials to third-party endpoints.
             _is_native_anthropic = new_provider == "anthropic"
+            _is_claude_code_proxy = new_provider in {"claude-code", "claude_code_cli"}
             effective_key = (api_key or agent.api_key or resolve_anthropic_token() or "") if _is_native_anthropic else (api_key or agent.api_key or "")
+            if _is_claude_code_proxy and (not api_key or effective_key == "claude-code-cli"):
+                # Local Claude Code subscription proxy ignores SDK auth; the
+                # SDK just needs a non-empty placeholder during construction.
+                effective_key = "claude-code-subscription-proxy"
 
             # MiniMax OAuth: swap static string for a per-request callable token
             # provider so the rebuilt client survives 15-min token expiry. See
