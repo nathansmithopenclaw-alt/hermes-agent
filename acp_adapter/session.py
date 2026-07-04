@@ -637,6 +637,17 @@ class SessionManager:
             "model": model or default_model,
         }
 
+        # HERMES_ACP_MAX_ITERATIONS: raise the AIAgent tool-call budget (default 90)
+        # for ACP worker sessions. Long autonomous coding nodes under a harness like
+        # Zenith burn iterations on a tight TDD loop and otherwise stop mid-task with
+        # `max_iterations_reached` without ever calling end_node — the driving
+        # orchestrator sees an unexplained end_turn. Slow local models are hit
+        # hardest (many small steps). Opt-in via env so editor-attached ACP sessions
+        # keep the conservative default.
+        max_iter_env = os.getenv("HERMES_ACP_MAX_ITERATIONS", "").strip()
+        if max_iter_env.isdigit() and int(max_iter_env) > 0:
+            kwargs["max_iterations"] = int(max_iter_env)
+
         try:
             runtime = resolve_runtime_provider(requested=requested_provider or config_provider)
             kwargs.update(
