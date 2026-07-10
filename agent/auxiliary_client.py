@@ -929,6 +929,9 @@ class _CodexCompletionsAdapter:
                     # match the main-agent Codex transport behavior.
                     if effort == "minimal":
                         effort = "low"
+                    # Carried (Smith Crafts): Responses endpoint caps at xhigh.
+                    if effort in ("ultra", "max"):
+                        effort = "xhigh"
                     resp_kwargs["reasoning"] = {
                         "effort": effort,
                         "summary": "auto",

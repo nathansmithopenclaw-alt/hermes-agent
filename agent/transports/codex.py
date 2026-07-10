@@ -292,7 +292,14 @@ class ResponsesApiTransport(ProviderTransport):
                 if github_reasoning is not None:
                     kwargs["reasoning"] = github_reasoning
             else:
-                kwargs["reasoning"] = {"effort": reasoning_effort, "summary": "auto"}
+                # Carried (Smith Crafts): the chatgpt.com Responses endpoint
+                # caps at xhigh ("Invalid value: 'ultra'", live 2026-07-10);
+                # 'ultra' exists only on the codex-CLI app-server protocol.
+                _resp_clamp = {"ultra": "xhigh", "max": "xhigh"}
+                kwargs["reasoning"] = {
+                    "effort": _resp_clamp.get(reasoning_effort, reasoning_effort),
+                    "summary": "auto",
+                }
                 kwargs["include"] = (
                     ["reasoning.encrypted_content"] if replay_encrypted_reasoning else []
                 )
