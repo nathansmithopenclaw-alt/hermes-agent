@@ -791,7 +791,9 @@ def apply_subprocess_home_env(env: dict[str, str]) -> None:
         env["HOME"] = home
 
 
-VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+# Carried (Smith Crafts): "ultra" — codex-backend level for Sol-family models
+# (gpt-5.6-sol). Transports forward effort verbatim; backend-validated 2026-07-09.
+VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
 def parse_reasoning_effort(effort) -> dict | None:
