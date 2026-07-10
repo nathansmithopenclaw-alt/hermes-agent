@@ -46,6 +46,7 @@ const { adoptServedDashboardToken } = require('./dashboard-token.cjs')
 const { waitForDashboardPortAnnouncement } = require('./backend-ready.cjs')
 const { dashboardFallbackArgs, sourceDeclaresServe } = require('./backend-command.cjs')
 const { serializeJsonBody, setJsonRequestHeaders } = require('./oauth-net-request.cjs')
+const { createOAuthSessionKeepalive } = require('./oauth-session-keepalive.cjs')
 const { fetchMarketplaceThemes, searchMarketplaceThemes } = require('./vscode-marketplace.cjs')
 const { buildDesktopBackendEnv, normalizeHermesHomeRoot } = require('./backend-env.cjs')
 const { readWindowsUserEnvVar } = require('./windows-user-env.cjs')
@@ -3970,6 +3971,7 @@ function sendClosePreviewRequested() {
 // renderer's WebSocket to the local backend; the renderer reconnects on this
 // signal so the chat composer doesn't stay stuck on "Starting Hermes...".
 function sendPowerResume() {
+  refreshOauthSessionsNow('power-resume')
   if (!mainWindow || mainWindow.isDestroyed()) return
   const { webContents } = mainWindow
   if (!webContents || webContents.isDestroyed()) return
@@ -4399,6 +4401,11 @@ function installMediaPermissions() {
 // ---------------------------------------------------------------------------
 
 const OAUTH_SESSION_PARTITION = 'persist:hermes-remote-oauth'
+const OAUTH_SESSION_KEEPALIVE_INTERVAL_MS = Math.max(
+  60_000,
+  Number(process.env.HERMES_DESKTOP_OAUTH_KEEPALIVE_MS) || 10 * 60_000
+)
+let oauthSessionKeepalive = null
 
 function getOauthSession() {
   if (oauthSession || !app.isReady()) return oauthSession
@@ -4648,6 +4655,54 @@ async function mintGatewayWsTicket(baseUrl) {
     throw new Error('Gateway did not return a WS ticket.')
   }
   return ticket
+}
+
+function configuredOauthRemoteTargets() {
+  const config = readDesktopConnectionConfig()
+  const targets = []
+
+  if (config.mode === 'remote' && normAuthMode(config.remote?.authMode) === 'oauth' && config.remote?.url) {
+    targets.push({ baseUrl: normalizeRemoteBaseUrl(config.remote.url) })
+  }
+
+  for (const entry of Object.values(config.profiles || {})) {
+    if (!entry || typeof entry !== 'object' || entry.mode !== 'remote') continue
+    if (normAuthMode(entry.authMode) !== 'oauth' || !entry.url) continue
+    targets.push({ baseUrl: normalizeRemoteBaseUrl(entry.url) })
+  }
+
+  return targets
+}
+
+async function refreshOauthSessionForKeepalive(baseUrl) {
+  // No cookies means the user is signed out or intentionally local. Stay quiet;
+  // the visible sign-in flow remains the source of truth for reconnecting.
+  if (!(await hasLiveOauthSession(baseUrl))) return false
+  await mintGatewayWsTicket(baseUrl)
+  return true
+}
+
+function ensureOauthSessionKeepalive() {
+  if (oauthSessionKeepalive) return oauthSessionKeepalive
+  oauthSessionKeepalive = createOAuthSessionKeepalive({
+    getTargets: configuredOauthRemoteTargets,
+    intervalMs: OAUTH_SESSION_KEEPALIVE_INTERVAL_MS,
+    log: rememberLog,
+    refreshTarget: refreshOauthSessionForKeepalive
+  })
+  oauthSessionKeepalive.start({ immediate: false })
+  return oauthSessionKeepalive
+}
+
+function stopOauthSessionKeepalive() {
+  if (!oauthSessionKeepalive) return
+  oauthSessionKeepalive.stop()
+  oauthSessionKeepalive = null
+}
+
+function refreshOauthSessionsNow(reason) {
+  if (!oauthSessionKeepalive) return
+  void oauthSessionKeepalive.tick(reason)
 }
 
 // Build a fresh WS URL for the *current* connection. Critical for reconnects:
@@ -6359,6 +6414,7 @@ ipcMain.handle('hermes:connection-config:oauth-login', async (_event, rawUrl) =>
   // the URL defensively so a login can be driven from a raw URL too.
   const baseUrl = normalizeRemoteBaseUrl(rawUrl)
   await openOauthLoginWindow(baseUrl)
+  refreshOauthSessionsNow('oauth-login')
   return { ok: true, baseUrl, connected: await hasOauthSessionCookie(baseUrl) }
 })
 ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) => {
@@ -7633,6 +7689,7 @@ app.whenReady().then(() => {
   ensureWslWindowsFonts()
   configureSpellChecker()
   registerPowerResumeListeners()
+  ensureOauthSessionKeepalive()
   createWindow()
 
   // Win/Linux cold start: the launching hermes:// URL is in our own argv.
@@ -7694,6 +7751,7 @@ app.on('before-quit', () => {
   }
   flushDesktopLogBufferSync()
   closePreviewWatchers()
+  stopOauthSessionKeepalive()
 
   // Kill open PTYs before environment teardown to avoid the node-pty#904
   // ThreadSafeFunction SIGABRT race.
