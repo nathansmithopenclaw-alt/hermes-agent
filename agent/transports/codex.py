@@ -278,7 +278,14 @@ class ResponsesApiTransport(ProviderTransport):
             # the target model is on the allowlist; otherwise send no
             # `reasoning` key at all and let the model reason on its own.
             if grok_supports_reasoning_effort(model):
-                kwargs["reasoning"] = {"effort": reasoning_effort}
+                # Carried (Smith Crafts): xAI accepts only low/medium/high —
+                # clamp Hermes' wider levels (xhigh/ultra/max -> high) instead
+                # of forwarding verbatim and 400ing (grok-4.5 verified live
+                # 2026-07-10: "Invalid reasoning effort" on ultra).
+                _xai_clamp = {"xhigh": "high", "ultra": "high", "max": "high", "minimal": "low"}
+                kwargs["reasoning"] = {
+                    "effort": _xai_clamp.get(reasoning_effort, reasoning_effort)
+                }
         elif reasoning_enabled:
             if is_github_responses:
                 github_reasoning = params.get("github_reasoning_extra")
