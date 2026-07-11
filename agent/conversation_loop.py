@@ -789,6 +789,20 @@ def run_conversation(
                 agent.session_id or "-",
             )
 
+        # Repair may merge the newly appended user turn into the preceding user
+        # message, invalidating the index captured before repair. Re-anchor the
+        # ephemeral injection to the last surviving user message on every API
+        # iteration (compression can also compact the message list).
+        current_turn_user_idx = next(
+            (
+                idx
+                for idx in range(len(messages) - 1, -1, -1)
+                if isinstance(messages[idx], dict)
+                and messages[idx].get("role") == "user"
+            ),
+            -1,
+        )
+
         api_messages = []
         for idx, msg in enumerate(messages):
             api_msg = msg.copy()

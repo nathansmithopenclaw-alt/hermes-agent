@@ -3940,6 +3940,47 @@ class TestRunConversation:
         assert result["final_response"] == "Final answer"
         assert result["completed"] is True
 
+    def test_pre_llm_context_reaches_wire_after_consecutive_user_repair(self, agent):
+        """A resumed turn keeps ephemeral plugin context after user-message repair."""
+        self._setup_agent(agent)
+        packet = "<CURRENT_GROUND_TRUTH>resume packet</CURRENT_GROUND_TRUTH>"
+        history = [{"role": "user", "content": "turn one failed"}]
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content="Recovered",
+            finish_reason="stop",
+        )
+
+        def _plugin_hook(name, **_kwargs):
+            if name == "pre_llm_call":
+                return [{"context": packet}]
+            return []
+
+        with (
+            patch("hermes_cli.plugins.invoke_hook", side_effect=_plugin_hook),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation(
+                "turn two resume",
+                conversation_history=history,
+            )
+
+        request_messages = agent.client.chat.completions.create.call_args.kwargs["messages"]
+        wire_users = [msg for msg in request_messages if msg.get("role") == "user"]
+        assert wire_users == [
+            {
+                "role": "user",
+                "content": (
+                    "turn one failed\n\nturn two resume\n\n"
+                    "<CURRENT_GROUND_TRUTH>resume packet</CURRENT_GROUND_TRUTH>"
+                ),
+            }
+        ]
+        assert wire_users[0]["content"].count(packet) == 1
+        assert all(packet not in str(msg.get("content", "")) for msg in result["messages"])
+        assert all(packet not in str(msg.get("content", "")) for msg in history)
+
     def test_ollama_small_runtime_context_fails_before_api_call(self, agent, caplog):
         self._setup_agent(agent)
         agent.model = "qwen3.5:9b"
