@@ -66,8 +66,8 @@ import { installEmbedReferer } from './embed-referer'
 import { readDirForIpc } from './fs-read-dir'
 import { probeGatewayWebSocket } from './gateway-ws-probe'
 import { scanGitRepos } from './git-repo-scan'
-import {
 import { createOAuthSessionKeepalive } from './oauth-session-keepalive.cjs'
+import {
   fileDiffVsHead,
   repoStatus,
   reviewCommit,
