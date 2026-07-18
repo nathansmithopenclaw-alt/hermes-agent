@@ -101,6 +101,7 @@ import {
   TEXT_PREVIEW_SOURCE_MAX_BYTES
 } from './hardening'
 import { createLinkTitleWindow, guardLinkTitleSession, readLinkTitleWindowTitle } from './link-title-window'
+import { createLivenessStreak } from './liveness-streak'
 import { serializeJsonBody, setJsonRequestHeaders } from './oauth-net-request'
 import { decideProfileDeleteAction, profileNameFromDeleteRequest, resolveRouteProfile } from './profile-delete-routing'
 import {
@@ -1019,6 +1020,17 @@ function rememberLog(chunk) {
 
   scheduleDesktopLogFlush()
 }
+
+process.on('uncaughtException', error => {
+  rememberLog(`[main] Uncaught exception: ${error?.stack || error?.message || error}`)
+  flushDesktopLogBufferSync()
+})
+
+process.on('unhandledRejection', reason => {
+  const detail = reason instanceof Error ? reason.stack || reason.message : String(reason)
+  rememberLog(`[main] Unhandled rejection: ${detail}`)
+  flushDesktopLogBufferSync()
+})
 
 function openExternalUrl(rawUrl) {
   const raw = String(rawUrl || '').trim()
@@ -5399,8 +5411,12 @@ function configuredOauthRemoteTargets() {
     targets.push({ baseUrl: normalizeRemoteBaseUrl(config.remote.url) })
   }
 
-  for (const entry of Object.values(config.profiles || {})) {
-    if (!entry || typeof entry !== 'object' || entry.mode !== 'remote') continue
+  for (const rawEntry of Object.values(config.profiles || {})) {
+    if (!rawEntry || typeof rawEntry !== 'object') continue
+
+    const entry = rawEntry as any
+
+    if (entry.mode !== 'remote') continue
     if (normAuthMode(entry.authMode) !== 'oauth' || !entry.url) continue
     targets.push({ baseUrl: normalizeRemoteBaseUrl(entry.url) })
   }
@@ -6111,6 +6127,18 @@ async function buildRemoteConnection(rawUrl, authMode, token, source) {
     try {
       ticket = await mintGatewayWsTicket(baseUrl)
     } catch (error) {
+      const status = Number((error as any)?.statusCode)
+
+      if (status !== 401 && status !== 403) {
+        const err = new Error(
+          `Could not reach the remote Hermes gateway at ${baseUrl}. ` +
+            'Check that the backend is running and reachable, then retry.'
+        ) as any
+
+        err.cause = error
+        throw err
+      }
+
       const err = new Error(
         'Your remote gateway session has expired. ' + 'Open Settings → Gateway and click "Sign in" again.'
       ) as any
@@ -6485,6 +6513,12 @@ async function ensureBackend(profile) {
     return startHermes()
   }
 
+  if (globalRemoteActive() && !profileHasRemoteOverride(key)) {
+    const conn = await startHermes()
+
+    return { ...conn, profile: key }
+  }
+
   const existing = backendPool.get(key)
 
   if (existing) {
@@ -6591,6 +6625,7 @@ async function spawnPoolBackend(profile, entry) {
 
   if (remote) {
     await waitForHermes(remote.baseUrl, remote.token)
+    entry.remoteBaseUrl = remote.baseUrl
 
     return {
       ...remote,
@@ -7096,14 +7131,16 @@ function spawnSecondaryWindow({
 
   wireCommonWindowHandlers(win, zoomWiringForWindowKind('chat'))
 
-  win.loadURL(
-    buildSessionWindowUrl(sessionId, {
-      devServer: DEV_SERVER,
-      rendererIndexPath: DEV_SERVER ? undefined : resolveRendererIndex(),
-      watch,
-      newSession
-    })
-  )
+  win
+    .loadURL(
+      buildSessionWindowUrl(sessionId, {
+        devServer: DEV_SERVER,
+        rendererIndexPath: DEV_SERVER ? undefined : resolveRendererIndex(),
+        watch,
+        newSession
+      })
+    )
+    .catch(error => rememberLog(`Session window failed to load: ${error.stack || error.message}`))
 
   return win
 }
@@ -7227,7 +7264,9 @@ function spawnPetOverlayWindow(bounds) {
     }
   })
 
-  win.loadURL(petOverlayUrl())
+  win
+    .loadURL(petOverlayUrl())
+    .catch(error => rememberLog(`Pet overlay failed to load: ${error.stack || error.message}`))
 
   return win
 }
@@ -7391,9 +7430,13 @@ function createWindow() {
   })
 
   if (DEV_SERVER) {
-    mainWindow.loadURL(DEV_SERVER)
+    mainWindow
+      .loadURL(DEV_SERVER)
+      .catch(error => rememberLog(`Renderer failed to load: ${error.stack || error.message}`))
   } else {
-    mainWindow.loadURL(pathToFileURL(resolveRendererIndex()).toString())
+    mainWindow
+      .loadURL(pathToFileURL(resolveRendererIndex()).toString())
+      .catch(error => rememberLog(`Renderer failed to load: ${error.stack || error.message}`))
   }
 
   mainWindow.webContents.once('did-finish-load', () => {
@@ -7414,7 +7457,17 @@ ipcMain.handle('hermes:connection', async (_event, profile) => ensureBackend(pro
 // to confirm the cached PRIMARY backend is still reachable; if a remote one is
 // not, we drop the cache so the next getConnection() rebuilds it. Local backends
 // self-heal via their child 'exit' handler, so we never touch them here.
+const REVALIDATE_PROBE_TIMEOUT_MS = Math.max(1_000, Number(process.env.HERMES_DESKTOP_REVALIDATE_TIMEOUT_MS) || 8_000)
+const REVALIDATE_FAILURE_STREAK = Math.max(1, Number(process.env.HERMES_DESKTOP_REVALIDATE_FAILURES) || 3)
+const primaryLivenessStreak = createLivenessStreak({ threshold: REVALIDATE_FAILURE_STREAK })
+
 ipcMain.handle('hermes:connection:revalidate', async () => {
+  const [result] = await Promise.all([revalidatePrimaryConnection(), revalidatePooledRemoteBackends()])
+
+  return result
+})
+
+async function revalidatePrimaryConnection() {
   if (!connectionPromise) {
     return { ok: true, rebuilt: false }
   }
@@ -7436,10 +7489,24 @@ ipcMain.handle('hermes:connection:revalidate', async () => {
   const base = conn.baseUrl.replace(/\/+$/, '')
 
   try {
-    await fetchPublicJson(`${base}/api/status`, { timeoutMs: 2_500 })
+    await fetchPublicJson(`${base}/api/status`, { timeoutMs: REVALIDATE_PROBE_TIMEOUT_MS })
+    primaryLivenessStreak.recordSuccess()
 
     return { ok: true, rebuilt: false }
   } catch {
+    const failure = primaryLivenessStreak.recordFailure(base)
+
+    if (!failure.drop) {
+      if (failure.firstOfStreak) {
+        rememberLog(
+          `Cached remote Hermes backend failed a liveness probe (1/${failure.threshold}); ` +
+            'keeping the connection unless failures persist.'
+        )
+      }
+
+      return { ok: true, rebuilt: false }
+    }
+
     // Unreachable remote: drop the stale cache so the renderer's next reconnect
     // tick rebuilds a fresh, reachable descriptor. resetHermesConnection only
     // nulls connectionPromise for a remote (no child to SIGTERM).
@@ -7448,7 +7515,24 @@ ipcMain.handle('hermes:connection:revalidate', async () => {
 
     return { ok: true, rebuilt: true }
   }
-})
+}
+
+async function revalidatePooledRemoteBackends() {
+  const remoteEntries = [...backendPool.entries()].filter(([, entry]) => !entry.process && entry.remoteBaseUrl)
+
+  await Promise.all(
+    remoteEntries.map(async ([profile, entry]) => {
+      const base = String(entry.remoteBaseUrl).replace(/\/+$/, '')
+
+      try {
+        await fetchPublicJson(`${base}/api/status`, { timeoutMs: REVALIDATE_PROBE_TIMEOUT_MS })
+      } catch {
+        rememberLog(`Pooled remote backend for profile "${profile}" failed liveness probe; dropping stale descriptor.`)
+        stopPoolBackend(profile)
+      }
+    })
+  )
+}
 ipcMain.handle('hermes:backend:touch', async (_event, profile) => {
   touchPoolBackend(profile)
 
@@ -7893,12 +7977,11 @@ async function mergeRemoteProfileSessions(searchParams, remoteProfiles) {
   const offset = Math.max(0, Number(searchParams.get('offset')) || 0)
   const order = searchParams.get('order') === 'created' ? 'started_at' : 'last_active'
 
-  const primary = await ensureBackend(null)
-
-  const base = (await fetchJson(`${primary.baseUrl}/api/profiles/sessions?${searchParams}`, primary.token, {
-    method: 'GET',
-    timeoutMs: DEFAULT_FETCH_TIMEOUT_MS
-  }).catch(() => ({ sessions: [], total: 0, profile_totals: {} }))) as any
+  const base = (await fetchJsonForProfile(null, `/api/profiles/sessions?${searchParams}`).catch(() => ({
+    sessions: [],
+    total: 0,
+    profile_totals: {}
+  }))) as any
 
   // Over-fetch each remote from offset 0 (limit+offset rows) so the merged window
   // is correct for this page — mirrors the primary's per-profile over-fetch.
