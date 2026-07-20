@@ -12626,6 +12626,7 @@ def _(rid, params: dict) -> dict:
                 ack = _get_compute_host_supervisor().reload_mcp(
                     str(params.get("session_id") or ""),
                     request_id=f"reload-mcp-{rid}",
+                    always=bool(params.get("always", False)),
                 )
             except Exception as exc:
                 return _err(rid, 5019, f"compute-host reload_mcp failed: {exc}")

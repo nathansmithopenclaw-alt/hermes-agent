@@ -518,7 +518,17 @@ class ComputeHost:
         try:
             from tui_gateway import server
 
-            resp = server.handle_request({"id": request_id, "method": "reload.mcp", "params": {"session_id": sid, "confirm": True}})
+            resp = server.handle_request(
+                {
+                    "id": request_id,
+                    "method": "reload.mcp",
+                    "params": {
+                        "session_id": sid,
+                        "confirm": True,
+                        "always": bool(frame.get("always", False)),
+                    },
+                }
+            )
             self.emit({"type": "reload_mcp.ack", "sid": sid, "request_id": request_id, "response": resp})
         except Exception as exc:
             self.emit({"type": "control.error", "sid": sid, "request_id": request_id, "message": str(exc)})

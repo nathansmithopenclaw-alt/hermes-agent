@@ -165,6 +165,66 @@ def test_mutator_route_table_matches_prd_inventory():
     }
 
 
+def test_host_supervisor_reload_mcp_forwards_always(monkeypatch):
+    captured = {}
+
+    def _control(self, sid, *, route_name, payload, wait):
+        captured.update(
+            sid=sid,
+            route_name=route_name,
+            payload=payload,
+            wait=wait,
+        )
+        return {"ok": True}
+
+    monkeypatch.setattr(HostSupervisor, "control", _control)
+    supervisor = object.__new__(HostSupervisor)
+
+    assert supervisor.reload_mcp("sid", request_id="request", always=True) == {"ok": True}
+    assert captured == {
+        "sid": "sid",
+        "route_name": "reload.mcp",
+        "payload": {
+            "type": "reload_mcp",
+            "sid": "sid",
+            "request_id": "request",
+            "always": True,
+        },
+        "wait": True,
+    }
+
+
+def test_compute_host_reload_mcp_forwards_always_to_server(monkeypatch):
+    from tui_gateway import server
+
+    out = io.StringIO()
+    host = ComputeHost(stdout=out, max_workers=1, heartbeat_secs=0)
+    captured = {}
+
+    def _handle_request(request):
+        captured.update(request)
+        return {"id": "request", "result": {"status": "reloaded"}}
+
+    monkeypatch.setattr(server, "handle_request", _handle_request)
+    try:
+        host._handle_reload_mcp(
+            {"sid": "sid", "request_id": "request", "always": True}
+        )
+    finally:
+        host.close()
+
+    assert captured["method"] == "reload.mcp"
+    assert captured["params"] == {
+        "session_id": "sid",
+        "confirm": True,
+        "always": True,
+    }
+    ack = next(
+        frame for frame in _json_lines(out) if frame.get("type") == "reload_mcp.ack"
+    )
+    assert ack["response"]["result"]["status"] == "reloaded"
+
+
 def test_compute_host_compress_control_runs_identity_guard_in_host(monkeypatch):
     from tui_gateway import server
 

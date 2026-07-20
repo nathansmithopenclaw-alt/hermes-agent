@@ -456,7 +456,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           const { render: renderSlashOutput, sessionId } = resolved
           const mode = ctx.arg.trim().toLowerCase()
 
-          if (mode && !['always', 'force', 'now'].includes(mode)) {
+          if (mode && !['always', 'now'].includes(mode)) {
             renderSlashOutput('usage: /reload-mcp [now|always]')
 
             return
@@ -464,7 +464,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
           try {
             const result = await requestGateway<ReloadMcpResponse>('reload.mcp', {
-              confirm: mode === 'now' || mode === 'force' || mode === 'always',
+              confirm: mode === 'now' || mode === 'always',
               session_id: sessionId,
               ...(mode === 'always' && { always: true })
             })

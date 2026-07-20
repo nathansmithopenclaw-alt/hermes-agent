@@ -265,11 +265,22 @@ class HostSupervisor:
         self.start()
         self._send_frame({"type": "interrupt", "sid": sid, "request_id": request_id or uuid.uuid4().hex})
 
-    def reload_mcp(self, sid: str, *, request_id: str | None = None) -> dict:
+    def reload_mcp(
+        self,
+        sid: str,
+        *,
+        request_id: str | None = None,
+        always: bool = False,
+    ) -> dict:
         return self.control(
             sid,
             route_name="reload.mcp",
-            payload={"type": "reload_mcp", "sid": sid, "request_id": request_id or uuid.uuid4().hex},
+            payload={
+                "type": "reload_mcp",
+                "sid": sid,
+                "request_id": request_id or uuid.uuid4().hex,
+                "always": always,
+            },
             wait=True,
         )
 

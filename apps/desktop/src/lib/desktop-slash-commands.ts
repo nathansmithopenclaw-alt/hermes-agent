@@ -181,8 +181,7 @@ const DESKTOP_COMMAND_SPECS: readonly DesktopCommandSpec[] = [
     name: '/reload-mcp',
     description: 'Reload MCP servers and refresh tools for this session',
     aliases: ['/reload_mcp'],
-    surface: action('reload-mcp'),
-    args: true
+    surface: action('reload-mcp')
   },
 
   // No desktop surface, but carry an alias (underscore spelling variants).

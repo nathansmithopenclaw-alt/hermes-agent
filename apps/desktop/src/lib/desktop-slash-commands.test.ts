@@ -55,6 +55,7 @@ describe('desktop slash command curation', () => {
   it('surfaces /reload-mcp as a desktop action with an executable alias', () => {
     expect(resolveDesktopCommand('/reload-mcp')?.surface).toEqual({ kind: 'action', action: 'reload-mcp' })
     expect(resolveDesktopCommand('/reload_mcp')?.surface).toEqual({ kind: 'action', action: 'reload-mcp' })
+    expect(resolveDesktopCommand('/reload-mcp')?.args).toBeUndefined()
     expect(isDesktopSlashSuggestion('/reload-mcp')).toBe(true)
     expect(isDesktopSlashSuggestion('/reload_mcp')).toBe(false)
     expect(isDesktopSlashCommand('/reload-mcp')).toBe(true)

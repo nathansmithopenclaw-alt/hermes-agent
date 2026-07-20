@@ -88,3 +88,32 @@ class TestUserConfigMerge:
 
         cfg = cfg_mod.load_config()
         assert cfg["approvals"]["mcp_reload_confirm"] is False
+
+
+def test_gateway_compute_host_reload_forwards_always(monkeypatch):
+    from tui_gateway import server
+
+    calls = []
+
+    class _Supervisor:
+        def reload_mcp(self, sid, *, request_id=None, always=False):
+            calls.append((sid, request_id, always))
+            return {"status": "reloaded"}
+
+    sid = "compute-session"
+    server._sessions[sid] = {"agent": object()}
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda _session: True)
+    monkeypatch.setattr(server, "_get_compute_host_supervisor", lambda: _Supervisor())
+    try:
+        response = server.handle_request(
+            {
+                "id": 7,
+                "method": "reload.mcp",
+                "params": {"session_id": sid, "confirm": True, "always": True},
+            }
+        )
+    finally:
+        server._sessions.pop(sid, None)
+
+    assert response["result"]["status"] == "reloaded"
+    assert calls == [(sid, "reload-mcp-7", True)]
