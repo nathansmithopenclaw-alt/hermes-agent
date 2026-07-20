@@ -3242,6 +3242,9 @@ DEFAULT_CONFIG = {
         # upstream installer is not appropriate for the machine, for example
         # on non-admin accounts where `/Applications` is not writable.
         "refresh_cua_driver": True,
+        # Optional loopback HTTP(S) status endpoints that must recover after
+        # update restart handling. Redirects are rejected by the updater.
+        "health_urls": [],
     },
 
     # Language Server Protocol — semantic diagnostics from real

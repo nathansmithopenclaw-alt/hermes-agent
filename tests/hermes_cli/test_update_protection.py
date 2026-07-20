@@ -227,6 +227,8 @@ def test_protected_update_worktree_matches_in_place_fast_forward(tmp_path, monke
 
     assert in_place_result.isolation == "in_place"
     assert isolated_result.isolation == "worktree"
+    assert isolated_result.snapshot_ref is not None
+    assert _git(isolated, "rev-parse", isolated_result.snapshot_ref) == base
     assert _git(isolated, "rev-parse", "HEAD") == _git(in_place, "rev-parse", "HEAD")
     assert _git(isolated, "status", "--porcelain") == ""
     assert _git(in_place, "status", "--porcelain") == ""
@@ -583,7 +585,7 @@ def test_cmd_update_preserve_local_refuses_dirty_tree_without_harvest(
     with pytest.raises(SystemExit):
         hermes_main.cmd_update(
             SimpleNamespace(
-                preserve_local=True,
+                preserve_local=False,
                 dry_run=False,
                 harvest=False,
                 update_protection_manifest=str(manifest_path),
@@ -618,13 +620,28 @@ def test_cmd_update_harvest_commits_derives_then_runs_protected_update(
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(hermes_main, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(hermes_main, "_run_pre_update_backup", lambda args: None)
-    monkeypatch.setattr(hermes_main, "_invalidate_update_cache", lambda: None)
-    monkeypatch.setattr(hermes_main, "_clear_bytecode_cache", lambda root: 0)
+    monkeypatch.setattr(hermes_main, "_is_fork", lambda origin_url: True)
+    post_update_calls = []
+    monkeypatch.setattr(hermes_main, "_invalidate_update_cache", lambda: post_update_calls.append("cache"))
+    monkeypatch.setattr(
+        hermes_main,
+        "_clear_bytecode_cache",
+        lambda root: post_update_calls.append("bytecode") or 0,
+    )
     monkeypatch.setattr(hermes_main, "_install_python_dependencies_with_optional_fallback", lambda *a, **kw: None)
     monkeypatch.setattr(hermes_main, "_refresh_active_lazy_features", lambda: None)
     monkeypatch.setattr(hermes_main, "_update_node_dependencies", lambda: None)
     monkeypatch.setattr(hermes_main, "_build_web_ui", lambda *a, **kw: True)
-    monkeypatch.setattr(hermes_main, "_kill_stale_dashboard_processes", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        hermes_main,
+        "_kill_stale_dashboard_processes",
+        lambda *a, **kw: post_update_calls.append("dashboard-restart"),
+    )
+    monkeypatch.setattr(
+        hermes_main,
+        "_sync_with_upstream_if_needed",
+        lambda *a, **kw: post_update_calls.append("fork-sync"),
+    )
     monkeypatch.setattr(hermes_main, "_print_curator_first_run_notice", lambda: None)
     monkeypatch.setattr(hermes_main, "_print_curator_recent_run_notice", lambda: None)
     monkeypatch.setattr(hermes_main, "_ensure_fhs_path_guard", lambda: None)
@@ -671,16 +688,22 @@ def test_cmd_update_harvest_commits_derives_then_runs_protected_update(
         after_counts={"commits": 2, "files": 2, "tests": 1, "imports": 1, "commands": 1},
     )
     monkeypatch.setattr(update_protection, "derive_manifest", lambda *a, **kw: derived)
-    monkeypatch.setattr(
-        update_protection,
-        "run_protected_update",
-        lambda *a, **kw: ProtectedUpdateResult(
+    protected_calls = []
+
+    def fake_protected_update(*args, **kwargs):
+        protected_calls.append(kwargs)
+        return ProtectedUpdateResult(
             branch="smith-crafts/live",
             upstream="origin/main",
             strategy="merge",
             dry_run=False,
             checks=(CheckResult("file:local.py", True, "exists"),),
-        ),
+        )
+
+    monkeypatch.setattr(
+        update_protection,
+        "run_protected_update",
+        fake_protected_update,
     )
 
     hermes_main.cmd_update(
@@ -696,3 +719,9 @@ def test_cmd_update_harvest_commits_derives_then_runs_protected_update(
     assert "Harvested local changes: 1234567890ab" in out
     assert "Derived update-protection manifest" in out
     assert "Protected branch 'smith-crafts/live' updated" in out
+    assert post_update_calls[:2] == ["cache", "bytecode"]
+    assert "dashboard-restart" in post_update_calls
+    assert "fork-sync" not in post_update_calls
+    assert protected_calls[0]["isolation"] == "worktree"
+    assert ["git", "fetch", "origin", "main"] in calls
+    assert ["git", "fetch", "origin", "smith-crafts/live"] not in calls

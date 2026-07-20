@@ -86,6 +86,7 @@ class ProtectedUpdateResult:
     isolation: str = "in_place"
     commands: tuple[tuple[str, ...], ...] = ()
     checks: tuple[CheckResult, ...] = ()
+    snapshot_ref: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -888,6 +889,7 @@ def _update_in_worktree(
             isolation="worktree",
             commands=commands,
             checks=checks,
+            snapshot_ref=snapshot.ref,
         )
     finally:
         if worktree_created:
@@ -1008,4 +1010,5 @@ def run_protected_update(
         isolation=update_isolation,
         commands=commands,
         checks=checks,
+        snapshot_ref=snapshot.ref,
     )

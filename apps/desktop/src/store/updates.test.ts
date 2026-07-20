@@ -51,13 +51,27 @@ const {
   applyUpdates,
   $updateApply,
   $updateOverlayOpen,
+  $updateOverlayTarget,
   resetUpdateApplyState,
+  startActiveUpdate,
   startUpdatePoller,
   stopUpdatePoller,
   $updateStatus
 } = await import('./updates')
 
 const { setConnection } = await import('./session')
+
+const setRemote = (on: boolean) =>
+  setConnection({
+    baseUrl: 'http://box:9119',
+    isFullscreen: false,
+    mode: on ? 'remote' : 'local',
+    nativeOverlayWidth: 0,
+    token: 't',
+    wsUrl: 'ws://box:9119',
+    logs: [],
+    windowButtonPosition: null
+  })
 
 const status = (over: Partial<DesktopUpdateStatus> = {}): DesktopUpdateStatus => ({
   supported: true,
@@ -175,17 +189,6 @@ describe('checkBackendUpdates', () => {
     vi.useRealTimers()
   })
 
-  const setRemote = (on: boolean) =>
-    setConnection({
-      baseUrl: 'http://box:9119',
-      isFullscreen: false,
-      mode: on ? 'remote' : 'local',
-      nativeOverlayWidth: 0,
-      token: 't',
-      wsUrl: 'ws://box:9119',
-      logs: [],
-      windowButtonPosition: null
-    })
 
   it('maps the backend /update/check onto the backend status, including commits', async () => {
     setRemote(true)
@@ -364,6 +367,44 @@ describe('applyUpdates terminal state', () => {
     expect($updateApply.get().message).toMatch(/Quit and reopen/)
     expect($updateOverlayOpen.get()).toBe(true)
     expect(notifySpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('startActiveUpdate target selection', () => {
+  const applyMock = vi.fn()
+
+  beforeEach(() => {
+    applyMock.mockReset()
+    updateHermesSpy.mockReset()
+    $updateOverlayOpen.set(false)
+    ;(globalThis as unknown as { window: unknown }).window = {
+      hermesDesktop: { updates: { apply: applyMock } }
+    }
+  })
+
+  afterEach(() => {
+    delete (globalThis as unknown as { window?: unknown }).window
+  })
+
+  it('opens the backend target chooser without immediately updating in remote mode', () => {
+    setRemote(true)
+
+    startActiveUpdate()
+
+    expect($updateOverlayOpen.get()).toBe(true)
+    expect($updateOverlayTarget.get()).toBe('backend')
+    expect(applyMock).not.toHaveBeenCalled()
+    expect(updateHermesSpy).not.toHaveBeenCalled()
+  })
+
+  it('immediately applies the client update in local mode', async () => {
+    setRemote(false)
+    applyMock.mockResolvedValue({ ok: false, error: 'test-stop' })
+
+    startActiveUpdate()
+    await vi.waitFor(() => expect(applyMock).toHaveBeenCalledTimes(1))
+
+    expect($updateOverlayTarget.get()).toBe('client')
   })
 })
 

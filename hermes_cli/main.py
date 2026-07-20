@@ -307,6 +307,7 @@ from hermes_cli.subcommands.version import build_version_parser
 from hermes_cli.subcommands.update import build_update_parser
 from hermes_cli.subcommands.uninstall import build_uninstall_parser
 from hermes_cli.subcommands.dashboard import build_dashboard_parser
+from hermes_cli.subcommands.edge_relay import build_edge_relay_parser
 from hermes_cli.subcommands.gui import build_gui_parser
 from hermes_cli.subcommands.logs import build_logs_parser
 from hermes_cli.subcommands.prompt_size import build_prompt_size_parser
@@ -6360,6 +6361,71 @@ def _kill_stale_dashboard_processes(
 _warn_stale_dashboard_processes = _kill_stale_dashboard_processes
 
 
+def _open_update_health_url(url: str, timeout: float):
+    """Open one health URL without following redirects."""
+    from urllib.request import HTTPRedirectHandler, build_opener
+
+    class _RejectRedirects(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    return build_opener(_RejectRedirects()).open(url, timeout=timeout)
+
+
+def _verify_configured_update_health_urls(timeout: float = 45.0) -> None:
+    """Require configured post-update HTTP health endpoints to recover."""
+    import json as _json
+    import ipaddress as _ipaddress
+    import time as _time
+    from urllib.error import HTTPError, URLError
+    from urllib.parse import urlsplit
+
+    from hermes_cli.config import load_config
+
+    raw_urls = ((load_config() or {}).get("updates") or {}).get("health_urls", [])
+    if raw_urls in (None, ""):
+        return
+    if not isinstance(raw_urls, list) or not all(isinstance(url, str) for url in raw_urls):
+        raise RuntimeError("updates.health_urls must be a list of HTTP(S) URLs")
+
+    urls = [url.strip() for url in raw_urls if url.strip()]
+    for url in urls:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise RuntimeError(f"Invalid update health URL: {url}")
+        try:
+            is_loopback = _ipaddress.ip_address(parsed.hostname).is_loopback
+        except ValueError:
+            is_loopback = parsed.hostname == "localhost"
+        if not is_loopback or parsed.username or parsed.password:
+            raise RuntimeError(f"Update health URL must use a loopback host: {url}")
+
+        deadline = _time.monotonic() + max(timeout, 1.0)
+        last_error = "no response"
+        while _time.monotonic() < deadline:
+            try:
+                with _open_update_health_url(
+                    url, timeout=min(3.0, max(0.5, timeout))
+                ) as response:
+                    body = response.read()
+                    if response.status != 200:
+                        last_error = f"HTTP {response.status}"
+                    else:
+                        # Status endpoints are expected to be JSON. Parsing it
+                        # prevents an HTML error page with status 200 from
+                        # satisfying the runtime gate.
+                        _json.loads(body)
+                        print(f"  ✓ Runtime health check passed: {url}")
+                        break
+            except (HTTPError, URLError, OSError, ValueError) as exc:
+                last_error = str(exc)
+            _time.sleep(0.5)
+        else:
+            raise RuntimeError(
+                f"Post-update runtime health check failed for {url}: {last_error}"
+            )
+
+
 def _atomic_replace_dir(src: str, dst: str) -> None:
     """Replace directory *dst* with *src* without leaving *dst* half-deleted.
 
@@ -9992,6 +10058,65 @@ def _cmd_update_pip(args):
     print("✓ Update complete! Restart hermes to use the new version.")
 
 
+def _rollback_failed_protected_activation(protected_result, git_cmd: list[str]) -> bool:
+    """Restore the protected source snapshot after post-activation failure."""
+    snapshot_ref = getattr(protected_result, "snapshot_ref", None)
+    if not snapshot_ref:
+        return False
+
+    print()
+    print(f"→ Rolling back protected update to {snapshot_ref}...")
+    reset = subprocess.run(
+        git_cmd + ["reset", "--hard", snapshot_ref],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if reset.returncode != 0:
+        detail = (reset.stderr or reset.stdout or "unknown git error").strip()
+        print(f"  ✗ Automatic rollback failed: {detail}")
+        print(f"  Restore manually: git reset --hard {snapshot_ref}")
+        return False
+
+    _clear_bytecode_cache(PROJECT_ROOT)
+    _write_update_incomplete_marker()
+    try:
+        _kill_stale_dashboard_processes(
+            reason="the protected update failed runtime verification and was rolled back"
+        )
+    except Exception as exc:
+        logger.debug("Dashboard cleanup after protected rollback failed: %s", exc)
+    try:
+        from hermes_cli.gateway import is_macos, launchd_restart
+
+        if is_macos():
+            launchd_restart()
+    except Exception as exc:
+        logger.debug("Gateway restart after protected rollback failed: %s", exc)
+
+    print("  ✓ Protected source snapshot restored")
+    print("  ℹ Dependency repair is marked for the next Hermes launch")
+    return True
+
+
+def _handle_update_subprocess_failure(error, args, protected_result, git_cmd: list[str]) -> None:
+    """Fail closed after protected activation; ZIP fallback is pre-activation only."""
+    if protected_result is not None:
+        _rollback_failed_protected_activation(protected_result, git_cmd)
+        print(f"✗ Update failed: {error}")
+        sys.exit(1)
+
+    if sys.platform == "win32":
+        print(f"⚠ Git update failed: {error}")
+        print("→ Falling back to ZIP download...")
+        print()
+        _update_via_zip(args)
+        return
+
+    print(f"✗ Update failed: {error}")
+    sys.exit(1)
+
+
 def _cmd_update_impl(args, gateway_mode: bool):
     """Body of ``cmd_update`` — kept separate so the wrapper can always
     restore stdio even on ``sys.exit``."""
@@ -10194,19 +10319,48 @@ def _cmd_update_impl(args, gateway_mode: bool):
             _resume_windows_gateways_after_update(_windows_gateway_resume)
         return
 
+    # Protection is installation policy, not an operator-memory test. Resolve it
+    # before branch selection/fetch so Desktop's ordinary `hermes update --yes`
+    # invocation fetches the manifest's upstream instead of a local-only
+    # protected branch.
+    protection_manifest = _load_update_protection_manifest_for_update(args)
+    explicitly_protected = bool(
+        getattr(args, "preserve_local", False) or getattr(args, "harvest", False)
+    )
+    protected_update_requested = bool(
+        explicitly_protected
+        or (
+            protection_manifest is not None
+            and not bool(getattr(args, "force_destructive_update", False))
+        )
+    )
+    if protected_update_requested:
+        protection_manifest = _manifest_for_protected_update(args, protection_manifest)
+    protected_update_completed = False
+    protected_result = None
+
     # Fetch and pull
     try:
 
         # Resolve the target branch up front so the fetch can be scoped to it.
-        # A bare `git fetch origin` pulls every ref, and this repo carries
-        # thousands of auto-generated branches — an unscoped fetch can stall for
-        # minutes on a non-single-branch checkout. Fetch only what we update
-        # against.
+        # Protected installs fetch their manifest upstream; the protected branch
+        # itself may intentionally exist only on a private/local remote.
         branch = _resolve_update_branch(args)
+        fetch_branch = branch
+        if protected_update_requested:
+            upstream_ref = (
+                getattr(args, "upstream_branch", None)
+                or protection_manifest.upstream_branch
+            )
+            fetch_branch = (
+                upstream_ref[len("origin/") :]
+                if upstream_ref.startswith("origin/")
+                else upstream_ref
+            )
 
         print("→ Fetching updates...")
         fetch_result = subprocess.run(
-            git_cmd + ["fetch", "origin", branch],
+            git_cmd + ["fetch", "origin", fetch_branch],
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
@@ -10239,16 +10393,11 @@ def _cmd_update_impl(args, gateway_mode: bool):
         current_branch = result.stdout.strip()
 
         # --- Smith Crafts local-patch protection gate -------------------
-        # Decide protected vs. raw update BEFORE touching the tree. The
-        # protected path runs a self-contained rebase-with-manifest-checks
-        # and returns; the raw path may be refused outright when local
-        # protection is active, otherwise it falls through to the normal
-        # (upstream) update flow below.
-        protection_manifest = _load_update_protection_manifest_for_update(args)
-        protected_update_requested = bool(
-            getattr(args, "preserve_local", False) or getattr(args, "harvest", False)
-        )
-        branch = "main"
+        # Protected policy was resolved before fetch. The protected arm performs
+        # candidate integration; the raw arm below is skipped entirely on
+        # success, and both converge on the common post-update pipeline.
+        # Preserve the branch resolved before fetch for the raw path. Protected
+        # integration uses the manifest's protected/upstream refs directly.
 
         if protected_update_requested:
             from hermes_cli.update_protection import (
@@ -10257,10 +10406,6 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 run_protected_update,
             )
 
-            protection_manifest = _manifest_for_protected_update(
-                args,
-                protection_manifest,
-            )
             target_branch = getattr(args, "local_branch", None) or protection_manifest.protected_branch
             status_result = subprocess.run(
                 git_cmd + ["status", "--porcelain"],
@@ -10307,7 +10452,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     branch=getattr(args, "local_branch", None),
                     upstream=getattr(args, "upstream_branch", None),
                     strategy=getattr(args, "update_strategy", None),
-                    isolation="worktree" if bool(getattr(args, "worktree", False)) else "in_place",
+                    # Protected installations always resolve in an isolated
+                    # worktree. Activation occurs only after manifest checks.
+                    isolation="worktree",
                     dry_run=bool(getattr(args, "dry_run", False)),
                     fetch=False,
                     python_executable=sys.executable,
@@ -10321,292 +10468,106 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 return
 
             _print_protected_update_summary(protected_result)
-            # Protected update fully handled the checkout/rebase/checks.
-            return
+            protected_update_completed = True
 
-        # Raw (non-protected) path: refuse the destructive update if local
-        # protection is configured, unless the user forced it.
-        from hermes_cli.update_protection import (
-            inspect_git_state,
-            should_block_destructive_update,
-        )
-
-        if protection_manifest is not None:
-            state = inspect_git_state(
-                PROJECT_ROOT,
-                git_cmd=git_cmd,
-                upstream=protection_manifest.upstream_branch,
+        if not protected_update_completed:
+                # Raw (non-protected) path: refuse the destructive update if local
+            # protection is configured, unless the user forced it.
+            from hermes_cli.update_protection import (
+                inspect_git_state,
+                should_block_destructive_update,
             )
-            blocked, reasons = should_block_destructive_update(
-                protection_manifest,
-                state,
-                force=bool(getattr(args, "force_destructive_update", False)),
-            )
-            if blocked:
-                _print_update_protection_refusal(reasons)
-                sys.exit(1)
-        # --- end Smith Crafts protection gate ---------------------------
 
-        # If user is on a different branch than the update target, switch
-        # to the target. When the target is "main" this is the historical
-        # "always update against main" behavior; for any other target it's
-        # the same thing — get HEAD onto the requested branch first, then
-        # fast-forward.
-        if current_branch != branch:
-            label = (
-                "detached HEAD"
-                if current_branch == "HEAD"
-                else f"branch '{current_branch}'"
-            )
-            print(f"  ⚠ Currently on {label} — switching to {branch} for update...")
-            # Stash before checkout so uncommitted work isn't lost
-            auto_stash_ref = _stash_local_changes_if_needed(git_cmd, PROJECT_ROOT)
-            checkout_result = subprocess.run(
-                git_cmd + ["checkout", branch],
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-            )
-            if checkout_result.returncode != 0:
-                # Local checkout doesn't have this branch yet. Try to set
-                # it up as a tracking branch of origin/<branch>. This is
-                # the common case when the requested branch exists upstream
-                # but was never checked out locally.
-                track_result = subprocess.run(
-                    git_cmd + ["checkout", "-B", branch, f"origin/{branch}"],
-                    cwd=PROJECT_ROOT,
-                    capture_output=True,
-                    text=True,
-                )
-                if track_result.returncode != 0:
-                    # Restore the user's prior branch + stash before bailing
-                    # so we don't leave them stranded in a weird state.
-                    if auto_stash_ref is not None:
-                        _restore_stashed_changes(
-                            git_cmd,
-                            PROJECT_ROOT,
-                            auto_stash_ref,
-                            prompt_user=False,
-                            input_fn=gw_input_fn,
-                        )
-                    print(f"✗ Branch '{branch}' does not exist locally or on origin.")
-                    if track_result.stderr.strip():
-                        print(f"  {track_result.stderr.strip().splitlines()[0]}")
-                    sys.exit(1)
-        else:
-            auto_stash_ref = _stash_local_changes_if_needed(git_cmd, PROJECT_ROOT)
-
-        prompt_for_restore = (
-            auto_stash_ref is not None
-            and not assume_yes
-            and (gateway_mode or (sys.stdin.isatty() and sys.stdout.isatty()))
-        )
-
-        # Check if there are updates
-        result = subprocess.run(
-            git_cmd + ["rev-list", f"HEAD..origin/{branch}", "--count"],
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        commit_count = int(result.stdout.strip())
-
-        if commit_count == 0:
-            _invalidate_update_cache()
-
-            # Even if origin is up to date, the fork may be behind upstream
-            if is_fork and branch == "main":
-                _sync_with_upstream_if_needed(git_cmd, PROJECT_ROOT)
-
-            # Restore stash and switch back to original branch if we moved
-            if auto_stash_ref is not None:
-                _restore_stashed_changes(
-                    git_cmd,
-                    PROJECT_ROOT,
-                    auto_stash_ref,
-                    prompt_user=prompt_for_restore,
-                    input_fn=gw_input_fn,
-                )
-            if current_branch not in {branch, "HEAD"}:
-                subprocess.run(
-                    git_cmd + ["checkout", current_branch],
-                    cwd=PROJECT_ROOT,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-
-            # A current checkout does NOT imply a healthy install: a previous
-            # dependency sync may have failed partway (classic on Windows,
-            # where a running gateway/desktop backend keeps .pyd files locked
-            # and uv/pip dies with access-denied, stranding the venv between
-            # versions). Probe the venv's core imports and repair if broken —
-            # otherwise "Already up to date!" gaslights the user while their
-            # install stays bricked.
-            healthy, detail = _venv_core_imports_healthy()
-            if not healthy:
-                print("⚠ Checkout is current, but the venv is unhealthy:")
-                print(f"  {detail}")
-                print("→ Repairing Python dependencies...")
-                _write_update_incomplete_marker()
-                from hermes_cli.managed_uv import ensure_uv
-
-                repair_uv = ensure_uv()
-                # A managed install whose venv is gone entirely (interrupted
-                # repair after the old venv was moved aside) needs the venv
-                # recreated before dependencies can be installed into it.
-                venv_python_missing = not (
-                    PROJECT_ROOT
-                    / "venv"
-                    / ("Scripts" if _is_windows() else "bin")
-                    / ("python.exe" if _is_windows() else "python")
-                ).exists()
-                if venv_python_missing and repair_uv:
-                    print("→ Recreating virtual environment...")
-                    subprocess.run(
-                        [repair_uv, "venv", "venv"],
-                        cwd=PROJECT_ROOT,
-                        check=False,
-                    )
-                if repair_uv:
-                    repair_env = {**os.environ, "VIRTUAL_ENV": str(PROJECT_ROOT / "venv")}
-                    _install_python_dependencies_with_optional_fallback(
-                        [repair_uv, "pip"], env=repair_env, group="all"
-                    )
-                else:
-                    _install_python_dependencies_with_optional_fallback(
-                        [sys.executable, "-m", "pip"], group="all"
-                    )
-                _clear_update_incomplete_marker()
-                healthy_after, detail_after = _venv_core_imports_healthy()
-                if healthy_after:
-                    print("✓ Dependencies repaired!")
-                else:
-                    print(f"⚠ Venv still unhealthy after repair: {detail_after}")
-                    print("  Close all Hermes windows/gateways and re-run: hermes update")
-            else:
-                print("✓ Already up to date!")
-            _resume_windows_gateways_after_update(_windows_gateway_resume)
-            return
-
-        print(f"→ Found {commit_count} new commit(s)")
-
-        print("→ Pulling updates...")
-        update_succeeded = False
-        # Capture the pre-pull SHA so we can auto-roll-back if the new code
-        # has a syntax error in a critical-path file (PR #28452 incident:
-        # orphan merge-conflict markers in hermes_cli/config.py bricked
-        # every user who ran ``hermes update`` for the 7 minutes between
-        # the bad commit and the fix landing).
-        pre_pull_sha = _capture_head_sha(git_cmd, PROJECT_ROOT)
-        try:
-            pull_result = subprocess.run(
-                git_cmd + ["pull", "--ff-only", "origin", branch],
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-            )
-            if pull_result.returncode != 0:
-                # Smith Crafts: before a destructive reset, re-check local
-                # patch protection so a diverged-history reset can't silently
-                # blow away protected local commits (unless --force-destructive).
-                reset_state = inspect_git_state(
+            if protection_manifest is not None:
+                state = inspect_git_state(
                     PROJECT_ROOT,
                     git_cmd=git_cmd,
-                    upstream=f"origin/{branch}",
+                    upstream=protection_manifest.upstream_branch,
                 )
                 blocked, reasons = should_block_destructive_update(
-                    None,
-                    reset_state,
+                    protection_manifest,
+                    state,
                     force=bool(getattr(args, "force_destructive_update", False)),
                 )
                 if blocked:
                     _print_update_protection_refusal(reasons)
                     sys.exit(1)
+            # --- end Smith Crafts protection gate ---------------------------
 
-                # ff-only failed — local and remote have diverged (e.g. upstream
-                # force-pushed or rebase).  Since local changes are already
-                # stashed, reset to match the remote exactly.
-                print(
-                    "  ⚠ Fast-forward not possible (history diverged), resetting to match remote..."
+            # If user is on a different branch than the update target, switch
+            # to the target. When the target is "main" this is the historical
+            # "always update against main" behavior; for any other target it's
+            # the same thing — get HEAD onto the requested branch first, then
+            # fast-forward.
+            if current_branch != branch:
+                label = (
+                    "detached HEAD"
+                    if current_branch == "HEAD"
+                    else f"branch '{current_branch}'"
                 )
-                reset_result = subprocess.run(
-                    git_cmd + ["reset", "--hard", f"origin/{branch}"],
+                print(f"  ⚠ Currently on {label} — switching to {branch} for update...")
+                # Stash before checkout so uncommitted work isn't lost
+                auto_stash_ref = _stash_local_changes_if_needed(git_cmd, PROJECT_ROOT)
+                checkout_result = subprocess.run(
+                    git_cmd + ["checkout", branch],
                     cwd=PROJECT_ROOT,
                     capture_output=True,
                     text=True,
                 )
-                if reset_result.returncode != 0:
-                    print(f"✗ Failed to reset to origin/{branch}.")
-                    if reset_result.stderr.strip():
-                        print(f"  {reset_result.stderr.strip()}")
-                    print(
-                        f"  Try manually: git fetch origin && git reset --hard origin/{branch}"
-                    )
-                    sys.exit(1)
-
-            # Post-pull syntax guard: validate critical-path files actually
-            # parse before declaring the update successful. If a bad commit
-            # made it through CI (e.g. admin-merge bypass of a failing
-            # ruff check), this catches it on the user side and rolls back
-            # so the CLI stays bootable. The user can then retry ``hermes
-            # update`` later once a fix lands upstream.
-            syntax_ok, failing_path, syntax_error = _validate_critical_files_syntax(
-                PROJECT_ROOT
-            )
-            if not syntax_ok:
-                print()
-                print("✗ Pulled code has a syntax error in a critical file:")
-                print(f"  {failing_path}")
-                if syntax_error:
-                    # py_compile errors can be multi-line; show the first
-                    # ~6 lines so the user sees the actual SyntaxError text.
-                    for line in str(syntax_error).splitlines()[:6]:
-                        print(f"    {line}")
-                if pre_pull_sha:
-                    print()
-                    print(f"→ Rolling back to {pre_pull_sha[:10]}...")
-                    rollback_result = subprocess.run(
-                        git_cmd + ["reset", "--hard", pre_pull_sha],
+                if checkout_result.returncode != 0:
+                    # Local checkout doesn't have this branch yet. Try to set
+                    # it up as a tracking branch of origin/<branch>. This is
+                    # the common case when the requested branch exists upstream
+                    # but was never checked out locally.
+                    track_result = subprocess.run(
+                        git_cmd + ["checkout", "-B", branch, f"origin/{branch}"],
                         cwd=PROJECT_ROOT,
                         capture_output=True,
                         text=True,
                     )
-                    if rollback_result.returncode == 0:
-                        print("  ✓ Rollback complete — your install is unchanged.")
-                        print("  Try ``hermes update`` again later once a fix lands.")
-                    else:
-                        print("  ✗ Rollback failed. Recover manually with:")
-                        print(f"    cd {PROJECT_ROOT} && git reset --hard {pre_pull_sha}")
-                        if rollback_result.stderr.strip():
-                            print(f"    ({rollback_result.stderr.strip().splitlines()[0]})")
-                else:
-                    print()
-                    print("  Could not capture pre-pull SHA — recover manually with:")
-                    print(f"    cd {PROJECT_ROOT} && git reflog && git reset --hard <prev-sha>")
-                sys.exit(1)
+                    if track_result.returncode != 0:
+                        # Restore the user's prior branch + stash before bailing
+                        # so we don't leave them stranded in a weird state.
+                        if auto_stash_ref is not None:
+                            _restore_stashed_changes(
+                                git_cmd,
+                                PROJECT_ROOT,
+                                auto_stash_ref,
+                                prompt_user=False,
+                                input_fn=gw_input_fn,
+                            )
+                        print(f"✗ Branch '{branch}' does not exist locally or on origin.")
+                        if track_result.stderr.strip():
+                            print(f"  {track_result.stderr.strip().splitlines()[0]}")
+                        sys.exit(1)
+            else:
+                auto_stash_ref = _stash_local_changes_if_needed(git_cmd, PROJECT_ROOT)
 
-            update_succeeded = True
-        finally:
-            if auto_stash_ref is not None:
-                # Don't attempt stash restore if the code update itself failed —
-                # working tree is in an unknown state.
-                if not update_succeeded:
-                    print(
-                        f"  ℹ️  Local changes preserved in stash (ref: {auto_stash_ref})"
-                    )
-                    print("  Restore manually with: git stash apply")
-                elif discard_local_changes:
-                    # Non-interactive update + user opted into discarding local
-                    # source edits (updates.non_interactive_local_changes:
-                    # discard). Throw the stash away instead of re-applying it.
-                    _discard_stashed_changes(
-                        git_cmd,
-                        PROJECT_ROOT,
-                        auto_stash_ref,
-                    )
-                else:
+            prompt_for_restore = (
+                auto_stash_ref is not None
+                and not assume_yes
+                and (gateway_mode or (sys.stdin.isatty() and sys.stdout.isatty()))
+            )
+
+            # Check if there are updates
+            result = subprocess.run(
+                git_cmd + ["rev-list", f"HEAD..origin/{branch}", "--count"],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            commit_count = int(result.stdout.strip())
+
+            if commit_count == 0:
+                _invalidate_update_cache()
+
+                # Even if origin is up to date, the fork may be behind upstream
+                if is_fork and branch == "main":
+                    _sync_with_upstream_if_needed(git_cmd, PROJECT_ROOT)
+
+                # Restore stash and switch back to original branch if we moved
+                if auto_stash_ref is not None:
                     _restore_stashed_changes(
                         git_cmd,
                         PROJECT_ROOT,
@@ -10614,6 +10575,192 @@ def _cmd_update_impl(args, gateway_mode: bool):
                         prompt_user=prompt_for_restore,
                         input_fn=gw_input_fn,
                     )
+                if current_branch not in {branch, "HEAD"}:
+                    subprocess.run(
+                        git_cmd + ["checkout", current_branch],
+                        cwd=PROJECT_ROOT,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+
+                # A current checkout does NOT imply a healthy install: a previous
+                # dependency sync may have failed partway (classic on Windows,
+                # where a running gateway/desktop backend keeps .pyd files locked
+                # and uv/pip dies with access-denied, stranding the venv between
+                # versions). Probe the venv's core imports and repair if broken —
+                # otherwise "Already up to date!" gaslights the user while their
+                # install stays bricked.
+                healthy, detail = _venv_core_imports_healthy()
+                if not healthy:
+                    print("⚠ Checkout is current, but the venv is unhealthy:")
+                    print(f"  {detail}")
+                    print("→ Repairing Python dependencies...")
+                    _write_update_incomplete_marker()
+                    from hermes_cli.managed_uv import ensure_uv
+
+                    repair_uv = ensure_uv()
+                    # A managed install whose venv is gone entirely (interrupted
+                    # repair after the old venv was moved aside) needs the venv
+                    # recreated before dependencies can be installed into it.
+                    venv_python_missing = not (
+                        PROJECT_ROOT
+                        / "venv"
+                        / ("Scripts" if _is_windows() else "bin")
+                        / ("python.exe" if _is_windows() else "python")
+                    ).exists()
+                    if venv_python_missing and repair_uv:
+                        print("→ Recreating virtual environment...")
+                        subprocess.run(
+                            [repair_uv, "venv", "venv"],
+                            cwd=PROJECT_ROOT,
+                            check=False,
+                        )
+                    if repair_uv:
+                        repair_env = {**os.environ, "VIRTUAL_ENV": str(PROJECT_ROOT / "venv")}
+                        _install_python_dependencies_with_optional_fallback(
+                            [repair_uv, "pip"], env=repair_env, group="all"
+                        )
+                    else:
+                        _install_python_dependencies_with_optional_fallback(
+                            [sys.executable, "-m", "pip"], group="all"
+                        )
+                    _clear_update_incomplete_marker()
+                    healthy_after, detail_after = _venv_core_imports_healthy()
+                    if healthy_after:
+                        print("✓ Dependencies repaired!")
+                    else:
+                        print(f"⚠ Venv still unhealthy after repair: {detail_after}")
+                        print("  Close all Hermes windows/gateways and re-run: hermes update")
+                else:
+                    print("✓ Already up to date!")
+                _resume_windows_gateways_after_update(_windows_gateway_resume)
+                return
+
+            print(f"→ Found {commit_count} new commit(s)")
+
+            print("→ Pulling updates...")
+            update_succeeded = False
+            # Capture the pre-pull SHA so we can auto-roll-back if the new code
+            # has a syntax error in a critical-path file (PR #28452 incident:
+            # orphan merge-conflict markers in hermes_cli/config.py bricked
+            # every user who ran ``hermes update`` for the 7 minutes between
+            # the bad commit and the fix landing).
+            pre_pull_sha = _capture_head_sha(git_cmd, PROJECT_ROOT)
+            try:
+                pull_result = subprocess.run(
+                    git_cmd + ["pull", "--ff-only", "origin", branch],
+                    cwd=PROJECT_ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                if pull_result.returncode != 0:
+                    # Smith Crafts: before a destructive reset, re-check local
+                    # patch protection so a diverged-history reset can't silently
+                    # blow away protected local commits (unless --force-destructive).
+                    reset_state = inspect_git_state(
+                        PROJECT_ROOT,
+                        git_cmd=git_cmd,
+                        upstream=f"origin/{branch}",
+                    )
+                    blocked, reasons = should_block_destructive_update(
+                        None,
+                        reset_state,
+                        force=bool(getattr(args, "force_destructive_update", False)),
+                    )
+                    if blocked:
+                        _print_update_protection_refusal(reasons)
+                        sys.exit(1)
+
+                    # ff-only failed — local and remote have diverged (e.g. upstream
+                    # force-pushed or rebase).  Since local changes are already
+                    # stashed, reset to match the remote exactly.
+                    print(
+                        "  ⚠ Fast-forward not possible (history diverged), resetting to match remote..."
+                    )
+                    reset_result = subprocess.run(
+                        git_cmd + ["reset", "--hard", f"origin/{branch}"],
+                        cwd=PROJECT_ROOT,
+                        capture_output=True,
+                        text=True,
+                    )
+                    if reset_result.returncode != 0:
+                        print(f"✗ Failed to reset to origin/{branch}.")
+                        if reset_result.stderr.strip():
+                            print(f"  {reset_result.stderr.strip()}")
+                        print(
+                            f"  Try manually: git fetch origin && git reset --hard origin/{branch}"
+                        )
+                        sys.exit(1)
+
+                # Post-pull syntax guard: validate critical-path files actually
+                # parse before declaring the update successful. If a bad commit
+                # made it through CI (e.g. admin-merge bypass of a failing
+                # ruff check), this catches it on the user side and rolls back
+                # so the CLI stays bootable. The user can then retry ``hermes
+                # update`` later once a fix lands upstream.
+                syntax_ok, failing_path, syntax_error = _validate_critical_files_syntax(
+                    PROJECT_ROOT
+                )
+                if not syntax_ok:
+                    print()
+                    print("✗ Pulled code has a syntax error in a critical file:")
+                    print(f"  {failing_path}")
+                    if syntax_error:
+                        # py_compile errors can be multi-line; show the first
+                        # ~6 lines so the user sees the actual SyntaxError text.
+                        for line in str(syntax_error).splitlines()[:6]:
+                            print(f"    {line}")
+                    if pre_pull_sha:
+                        print()
+                        print(f"→ Rolling back to {pre_pull_sha[:10]}...")
+                        rollback_result = subprocess.run(
+                            git_cmd + ["reset", "--hard", pre_pull_sha],
+                            cwd=PROJECT_ROOT,
+                            capture_output=True,
+                            text=True,
+                        )
+                        if rollback_result.returncode == 0:
+                            print("  ✓ Rollback complete — your install is unchanged.")
+                            print("  Try ``hermes update`` again later once a fix lands.")
+                        else:
+                            print("  ✗ Rollback failed. Recover manually with:")
+                            print(f"    cd {PROJECT_ROOT} && git reset --hard {pre_pull_sha}")
+                            if rollback_result.stderr.strip():
+                                print(f"    ({rollback_result.stderr.strip().splitlines()[0]})")
+                    else:
+                        print()
+                        print("  Could not capture pre-pull SHA — recover manually with:")
+                        print(f"    cd {PROJECT_ROOT} && git reflog && git reset --hard <prev-sha>")
+                    sys.exit(1)
+
+                update_succeeded = True
+            finally:
+                if auto_stash_ref is not None:
+                    # Don't attempt stash restore if the code update itself failed —
+                    # working tree is in an unknown state.
+                    if not update_succeeded:
+                        print(
+                            f"  ℹ️  Local changes preserved in stash (ref: {auto_stash_ref})"
+                        )
+                        print("  Restore manually with: git stash apply")
+                    elif discard_local_changes:
+                        # Non-interactive update + user opted into discarding local
+                        # source edits (updates.non_interactive_local_changes:
+                        # discard). Throw the stash away instead of re-applying it.
+                        _discard_stashed_changes(
+                            git_cmd,
+                            PROJECT_ROOT,
+                            auto_stash_ref,
+                        )
+                    else:
+                        _restore_stashed_changes(
+                            git_cmd,
+                            PROJECT_ROOT,
+                            auto_stash_ref,
+                            prompt_user=prompt_for_restore,
+                            input_fn=gw_input_fn,
+                        )
 
         _invalidate_update_cache()
 
@@ -10627,7 +10774,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             )
 
         # Fork upstream sync logic (only for main branch on forks)
-        if is_fork and branch == "main":
+        if not protected_update_completed and is_fork and branch == "main":
             _sync_with_upstream_if_needed(git_cmd, PROJECT_ROOT)
 
         # Reinstall Python dependencies. Prefer .[all], but if one optional extra
@@ -11805,19 +11952,19 @@ def _cmd_update_impl(args, gateway_mode: bool):
         else:
             _kill_stale_dashboard_processes()
 
+        _verify_configured_update_health_urls()
+
         print()
         print("Tip: You can now select a provider and model:")
         print("  hermes model              # Select provider and model")
 
     except subprocess.CalledProcessError as e:
-        if sys.platform == "win32":
-            print(f"⚠ Git update failed: {e}")
-            print("→ Falling back to ZIP download...")
-            print()
-            _update_via_zip(args)
-        else:
-            print(f"✗ Update failed: {e}")
-            sys.exit(1)
+        _handle_update_subprocess_failure(e, args, protected_result, git_cmd)
+    except Exception as e:
+        if protected_result is not None:
+            _rollback_failed_protected_activation(protected_result, git_cmd)
+        print(f"✗ Update failed: {e}")
+        sys.exit(1)
 
 
 def _coalesce_session_name_args(argv: list) -> list:
@@ -12748,6 +12895,27 @@ def _maybe_setup_dashboard_auth_interactively(args) -> None:
     print("    Saved to config.yaml under dashboard.basic_auth.")
     print("    Sign in at the dashboard with these credentials.")
     print()
+
+
+def cmd_edge_relay(args):
+    """Run the loopback edge relay and its supervised SSH tunnel."""
+    import asyncio
+
+    from hermes_cli.edge_relay import EdgeRelayConfig, run_edge_relay
+
+    config = EdgeRelayConfig(
+        remote_host=args.remote_host,
+        remote_user=args.remote_user,
+        remote_port=args.remote_port,
+        remote_backend_host=args.remote_backend_host,
+        listen_host=args.listen_host,
+        listen_port=args.listen_port,
+        ssh_path=args.ssh_path,
+    )
+    try:
+        asyncio.run(run_edge_relay(config))
+    except KeyboardInterrupt:
+        return
 
 
 def cmd_dashboard(args):
@@ -15412,6 +15580,11 @@ def main():
         cmd_dashboard=cmd_dashboard,
         cmd_dashboard_register=cmd_dashboard_register,
     )
+
+    # =========================================================================
+    # edge-relay command — stable localhost transport to a remote backend
+    # =========================================================================
+    build_edge_relay_parser(subparsers, cmd_edge_relay=cmd_edge_relay)
 
 
     # =========================================================================

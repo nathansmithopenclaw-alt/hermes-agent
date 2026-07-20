@@ -13,12 +13,14 @@ import {
 } from '@/components/ui/dialog'
 import { ErrorIcon, ErrorState } from '@/components/ui/error-state'
 import { Loader } from '@/components/ui/loader'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import type { DesktopUpdateCommit, DesktopUpdateStage, DesktopUpdateStatus } from '@/global'
 import { useI18n } from '@/i18n'
 import { buildCommitChangelog, type CommitGroup } from '@/lib/commit-changelog'
 import { AlertCircle, Check, Copy, Terminal } from '@/lib/icons'
 import { resolveUpdateCopy, type UpdateTarget } from '@/lib/update-copy'
 import { cn } from '@/lib/utils'
+import { $connection } from '@/store/session'
 import {
   $backendUpdateApply,
   $backendUpdateChecking,
@@ -32,6 +34,7 @@ import {
   applyUpdates,
   checkBackendUpdates,
   checkUpdates,
+  openUpdateOverlayFor,
   resetUpdateApplyState,
   setUpdateOverlayOpen,
   type UpdateApplyState
@@ -42,8 +45,10 @@ function totalItems(groups: readonly CommitGroup[]) {
 }
 
 export function UpdatesOverlay() {
+  const { t } = useI18n()
   const open = useStore($updateOverlayOpen)
   const target = useStore($updateOverlayTarget)
+  const connection = useStore($connection)
 
   const clientStatus = useStore($updateStatus)
   const clientChecking = useStore($updateChecking)
@@ -107,6 +112,20 @@ export function UpdatesOverlay() {
         onOpenAutoFocus={preventCloseButtonAutoFocus}
         showCloseButton={phase !== 'applying'}
       >
+        {connection?.mode === 'remote' && phase === 'idle' && (
+          <div className="border-b border-(--ui-stroke-tertiary) p-2">
+            <SegmentedControl
+              className="w-full"
+              onChange={openUpdateOverlayFor}
+              options={[
+                { id: 'client', label: t.updates.thisMac },
+                { id: 'backend', label: t.updates.connectedBackend }
+              ]}
+              value={target}
+            />
+          </div>
+        )}
+
         {phase === 'applying' && <ApplyingView apply={apply} isBackend={isBackend} />}
 
         {phase === 'manual' && (

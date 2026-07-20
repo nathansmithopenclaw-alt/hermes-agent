@@ -249,7 +249,18 @@ export function startActiveUpdate(): void {
   const target: UpdateTarget = isRemoteMode() ? 'backend' : 'client'
   $updateOverlayTarget.set(target)
   $updateOverlayOpen.set(true)
-  void (target === 'backend' ? applyBackendUpdate() : applyUpdates())
+
+  // A remote-mode Desktop controls two independently updatable installations:
+  // this Mac's client bundle and the connected backend. Do not silently choose
+  // the backend when the user clicks the generic About-panel button; open the
+  // target-aware overlay and let them choose. Local mode remains one-click.
+  if (target === 'backend') {
+    void checkBackendUpdates()
+    void checkUpdates()
+    return
+  }
+
+  void applyUpdates()
 }
 
 /** Re-read the running app's version from the Electron main process and

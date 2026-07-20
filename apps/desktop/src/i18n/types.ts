@@ -1556,6 +1556,8 @@ export interface Translations {
     availableTitleBackend: string
     availableBodyBackend: string
     availableBodyNoChangelog: string
+    thisMac: string
+    connectedBackend: string
     updateNow: string
     maybeLater: string
     moreChanges: (count: number) => string

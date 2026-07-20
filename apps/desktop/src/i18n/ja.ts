@@ -1813,6 +1813,8 @@ export const ja = defineLocale({
     availableBodyBackend: '接続中の Hermes バックエンドの新しいバージョンをインストールできます。',
     availableBodyNoChangelog:
       '新しいバージョンを利用できます。このインストール形式ではリリースノートは表示できません。',
+    thisMac: 'この Mac',
+    connectedBackend: '接続中のバックエンド',
     updateNow: '今すぐ更新',
     maybeLater: '後で',
     moreChanges: count => `さらに ${count} 件の変更が含まれています。`,
