@@ -2184,7 +2184,7 @@ def _load_dashboard_process_isolation_config(cfg: dict | None = None) -> dict[st
     }
 
 
-def _load_cfg() -> dict:
+def _load_cfg(*, strict: bool = False) -> dict:
     global _cfg_cache, _cfg_mtime, _cfg_path
     try:
         import yaml
@@ -2199,10 +2199,16 @@ def _load_cfg() -> dict:
         mtime = p.stat().st_mtime if p.exists() else None
         with _cfg_lock:
             if _cfg_cache is not None and _cfg_mtime == mtime and _cfg_path == p:
-                return _apply_managed(copy.deepcopy(_cfg_cache))
+                cached = copy.deepcopy(_cfg_cache)
+                if not isinstance(cached, dict):
+                    if strict:
+                        raise ValueError("config root must be a mapping")
+                    return {}
+                return _apply_managed(cached)
         if p.exists():
             with open(p, encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
+                loaded = yaml.safe_load(f)
+                data = {} if loaded is None else loaded
         else:
             data = {}
         with _cfg_lock:
@@ -2213,9 +2219,14 @@ def _load_cfg() -> dict:
             _cfg_cache = copy.deepcopy(data)
             _cfg_mtime = mtime
             _cfg_path = p
+        if not isinstance(data, dict):
+            if strict:
+                raise ValueError("config root must be a mapping")
+            return {}
         return _apply_managed(data)
     except Exception:
-        pass
+        if strict:
+            raise
     return {}
 
 
@@ -4508,6 +4519,43 @@ def _cfg_max_turns(cfg: dict, default: int) -> int:
         pass
     agent_cfg = cfg.get("agent") or {}
     return int(agent_cfg.get("max_turns") or cfg.get("max_turns") or default)
+
+
+def _refresh_agent_runtime_limits(agent) -> int:
+    """Refresh next-turn limits on a cached Desktop/TUI agent.
+
+    Desktop sessions retain their agent object so history, terminal/browser
+    resources, and prompt caches survive between turns.  Re-read config at the
+    safe turn boundary instead of pinning ``agent.max_turns`` for the lifetime
+    of that cached object.  ``build_turn_context`` rebuilds the operative
+    ``IterationBudget`` from ``agent.max_iterations`` when the turn starts.
+    """
+    current = int(getattr(agent, "max_iterations", 90) or 90)
+    try:
+        # Match fresh Desktop/TUI agent construction: when the override is
+        # removed, restore the surface's effective default rather than retaining
+        # a stale value from the cached agent.
+        cfg = _load_cfg(strict=True)
+        agent_cfg = cfg.get("agent")
+        if agent_cfg is not None and not isinstance(agent_cfg, dict):
+            raise ValueError("agent config must be a mapping")
+        refreshed = _cfg_max_turns(cfg, 90)
+    except Exception:
+        logger.warning(
+            "Ignoring invalid agent.max_turns during Desktop/TUI runtime refresh; "
+            "keeping %d",
+            current,
+            exc_info=True,
+        )
+        return current
+    agent.max_iterations = refreshed
+    return refreshed
+
+
+def _run_agent_turn(agent, user_message, run_kwargs: dict):
+    """Run one Desktop/TUI turn with current safe-boundary runtime limits."""
+    _refresh_agent_runtime_limits(agent)
+    return agent.run_conversation(user_message, **run_kwargs)
 
 
 def _parse_tui_skills_env() -> list[str]:
@@ -9974,7 +10022,10 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                     run_kwargs["task_id"] = session["session_key"]
             except (TypeError, ValueError):
                 pass
-            result = agent.run_conversation(run_message, **run_kwargs)
+            # Cached Desktop/TUI agents otherwise pin agent.max_turns from
+            # construction until /new or reconnect. The wrapper refreshes it at
+            # this safe boundary without replacing the session or history.
+            result = _run_agent_turn(agent, run_message, run_kwargs)
             if "moa_one_shot_restore" in session:
                 _restore = session.pop("moa_one_shot_restore", None)
                 # Restore the model the user was on before the /moa one-shot.
@@ -14632,11 +14683,10 @@ def _voice_tts_enabled() -> bool:
 def _voice_cfg_dict() -> dict:
     """Shape-safe accessor for the ``voice:`` block in config.yaml.
 
-    ``_load_cfg()`` returns raw ``yaml.safe_load()`` output, so both the
-    root AND ``voice`` may be any YAML scalar / list / None. A hand-edit
-    like ``voice: true`` or a malformed top-level config that parses to
-    a scalar would otherwise break ``.get("…")`` and take every
-    ``voice.*`` branch down with it (Copilot round-3..7 review on
+    ``_load_cfg()`` normalizes a non-mapping YAML root to ``{}``, but the
+    nested ``voice`` value may still be any YAML scalar / list / None. A
+    hand-edit like ``voice: true`` would otherwise break ``.get("…")`` and
+    take every ``voice.*`` branch down with it (Copilot round-3..7 review on
     #19835). Coerce through ``isinstance`` at every level so malformed
     config falls back to an empty dict instead of crashing /voice.
     """
