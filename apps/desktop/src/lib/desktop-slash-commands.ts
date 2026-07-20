@@ -38,6 +38,7 @@ export type DesktopActionId =
   | 'new'
   | 'pet'
   | 'profile'
+  | 'reload-mcp'
   | 'skin'
   | 'title'
   | 'yolo'
@@ -176,8 +177,15 @@ const DESKTOP_COMMAND_SPECS: readonly DesktopCommandSpec[] = [
   { name: '/usage', description: 'Show token usage for this session', surface: exec() },
   { name: '/version', description: 'Show Hermes Agent version', surface: exec() },
 
+  {
+    name: '/reload-mcp',
+    description: 'Reload MCP servers and refresh tools for this session',
+    aliases: ['/reload_mcp'],
+    surface: action('reload-mcp'),
+    args: true
+  },
+
   // No desktop surface, but carry an alias (underscore spelling variants).
-  { name: '/reload-mcp', aliases: ['/reload_mcp'], surface: unavailable('advanced') },
   { name: '/reload-skills', aliases: ['/reload_skills'], surface: unavailable('advanced') }
 ]
 

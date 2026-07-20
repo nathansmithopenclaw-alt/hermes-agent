@@ -57,6 +57,18 @@ async function actRender(ui: React.ReactElement) {
   return result!
 }
 
+function renderedMessageText(states: Record<string, unknown>[]): string {
+  return states
+    .flatMap(state => {
+      const messages = Array.isArray(state.messages)
+        ? (state.messages as Array<{ parts?: Array<{ text?: string }> }>)
+        : []
+
+      return messages.flatMap(message => (message.parts ?? []).map(part => part.text ?? ''))
+    })
+    .join('\n')
+}
+
 interface HarnessHandle {
   activeSessionIdRef: MutableRefObject<string | null>
   cancelRun: () => Promise<void>
@@ -275,6 +287,86 @@ describe('usePromptActions /title', () => {
     )
     expect(refreshSessions).not.toHaveBeenCalled()
     expect($sessions.get()[0]?.title).toBe('Old title')
+  })
+})
+
+describe('usePromptActions /reload-mcp', () => {
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+  })
+
+  it('reloads MCP tools for the current desktop session when invoked with now', async () => {
+    const states: Record<string, unknown>[] = []
+
+    const requestGateway = vi.fn(
+      async (method: string) => (method === 'reload.mcp' ? { status: 'reloaded' } : {}) as never
+    )
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onSeedState={state => states.push(state)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+      />
+    )
+
+    await handle!.submitText('/reload-mcp now')
+
+    expect(requestGateway).toHaveBeenCalledWith('reload.mcp', {
+      confirm: true,
+      session_id: RUNTIME_SESSION_ID
+    })
+    expect(requestGateway).not.toHaveBeenCalledWith('slash.exec', expect.anything())
+
+    expect(renderedMessageText(states)).toContain('MCP servers reloaded')
+  })
+
+  it('shows the gateway confirmation message for a bare reload command', async () => {
+    const states: Record<string, unknown>[] = []
+
+    const requestGateway = vi.fn(
+      async (method: string) =>
+        (method === 'reload.mcp'
+          ? { message: 'Run /reload-mcp now to proceed.', status: 'confirm_required' }
+          : {}) as never
+    )
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onSeedState={state => states.push(state)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+      />
+    )
+
+    await handle!.submitText('/reload-mcp')
+
+    expect(requestGateway).toHaveBeenCalledWith('reload.mcp', {
+      confirm: false,
+      session_id: RUNTIME_SESSION_ID
+    })
+    expect(renderedMessageText(states)).toContain('Run /reload-mcp now to proceed.')
+  })
+
+  it('persists the confirmation opt-out when invoked with always', async () => {
+    const requestGateway = vi.fn(async () => ({ status: 'reloaded' }) as never)
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness onReady={h => (handle = h)} refreshSessions={async () => undefined} requestGateway={requestGateway} />
+    )
+
+    await handle!.submitText('/reload_mcp always')
+
+    expect(requestGateway).toHaveBeenCalledWith('reload.mcp', {
+      always: true,
+      confirm: true,
+      session_id: RUNTIME_SESSION_ID
+    })
   })
 })
 

@@ -68,6 +68,11 @@ interface SlashCommandDeps {
   submitPromptText: (rawText: string, options?: SubmitTextOptions) => Promise<boolean>
 }
 
+interface ReloadMcpResponse {
+  message?: string
+  status?: string
+}
+
 /** The /slash command dispatcher, extracted from usePromptActions. */
 export function useSlashCommand(deps: SlashCommandDeps) {
   const {
@@ -440,6 +445,40 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           }
 
           await runExec(ctx)
+        },
+        'reload-mcp': async ctx => {
+          const resolved = await withSlashOutput(ctx)
+
+          if (!resolved) {
+            return
+          }
+
+          const { render: renderSlashOutput, sessionId } = resolved
+          const mode = ctx.arg.trim().toLowerCase()
+
+          if (mode && !['always', 'force', 'now'].includes(mode)) {
+            renderSlashOutput('usage: /reload-mcp [now|always]')
+
+            return
+          }
+
+          try {
+            const result = await requestGateway<ReloadMcpResponse>('reload.mcp', {
+              confirm: mode === 'now' || mode === 'force' || mode === 'always',
+              session_id: sessionId,
+              ...(mode === 'always' && { always: true })
+            })
+
+            if (result?.status === 'confirm_required') {
+              renderSlashOutput(result.message || 'Run /reload-mcp now to confirm.')
+
+              return
+            }
+
+            renderSlashOutput('MCP servers reloaded; this session now uses the refreshed tool inventory.')
+          } catch (err) {
+            renderSlashOutput(`error: ${err instanceof Error ? err.message : String(err)}`)
+          }
         },
         // /browser connect|disconnect|status manages the live CDP connection on
         // the gateway host, mirroring the TUI's browser.manage RPC. It mutates

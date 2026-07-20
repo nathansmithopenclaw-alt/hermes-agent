@@ -52,6 +52,15 @@ describe('desktop slash command curation', () => {
     expect(desktopSlashUnavailableMessage('/personality')).toBeNull()
   })
 
+  it('surfaces /reload-mcp as a desktop action with an executable alias', () => {
+    expect(resolveDesktopCommand('/reload-mcp')?.surface).toEqual({ kind: 'action', action: 'reload-mcp' })
+    expect(resolveDesktopCommand('/reload_mcp')?.surface).toEqual({ kind: 'action', action: 'reload-mcp' })
+    expect(isDesktopSlashSuggestion('/reload-mcp')).toBe(true)
+    expect(isDesktopSlashSuggestion('/reload_mcp')).toBe(false)
+    expect(isDesktopSlashCommand('/reload-mcp')).toBe(true)
+    expect(desktopSlashUnavailableMessage('/reload-mcp')).toBeNull()
+  })
+
   it('routes /pet through the desktop action handler and drops /pets', () => {
     expect(resolveDesktopCommand('/pet')?.surface).toEqual({ kind: 'action', action: 'pet' })
     expect(resolveDesktopCommand('/pet')?.args).toBe(true)
