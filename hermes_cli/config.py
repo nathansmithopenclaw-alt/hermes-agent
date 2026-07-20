@@ -2048,6 +2048,9 @@ DEFAULT_CONFIG = {
     # Web dashboard settings
     "dashboard": {
         "theme": "default",  # Dashboard visual theme: "default", "midnight", "ember", "mono", "cyberpunk", "rose"
+        # Keep the normal OAuth/password gate active even on a loopback bind.
+        # Useful when loopback is transported to another machine over SSH.
+        "require_auth_on_loopback": False,
         # Process-isolation rollout controls. Runtime reads these through the
         # raw config loader, so tui_gateway.server also owns explicit defaults.
         "turn_isolation": False,

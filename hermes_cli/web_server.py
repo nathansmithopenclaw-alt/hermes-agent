@@ -396,10 +396,15 @@ _LOOPBACK_HOST_VALUES: frozenset = frozenset({
 })
 
 
-def should_require_auth(host: str, allow_public: bool = False) -> bool:
+def should_require_auth(
+    host: str,
+    allow_public: bool = False,
+    require_on_loopback: bool = False,
+) -> bool:
     """Return True iff the dashboard auth gate must be active.
 
     Truth table:
+      require_on_loopback     → True  (explicit gate for tunneled loopback)
       host == loopback        → False (no auth — local-only, trusted operator)
       host != loopback        → True  (gate engages — OAuth or password required)
 
@@ -415,7 +420,7 @@ def should_require_auth(host: str, allow_public: bool = False) -> bool:
     MCP-persistence campaign, where ``--insecure --host 0.0.0.0`` left the
     config/MCP/agent surface open to internet scanners.
     """
-    return host not in _LOOPBACK_HOST_VALUES
+    return require_on_loopback or host not in _LOOPBACK_HOST_VALUES
 
 
 def _is_accepted_host(host_header: str, bound_host: str) -> bool:
@@ -17870,7 +17875,13 @@ def start_server(
     # injection / WS-auth paths can branch on it consistently.  Phase 3.5
     # uses this to decide whether to refuse the bind, log the gate-on
     # banner, and enable uvicorn proxy_headers.
-    app.state.auth_required = should_require_auth(host)
+    from hermes_cli.config import load_config as _load_server_config
+
+    _dashboard_config = (_load_server_config().get("dashboard") or {})
+    app.state.auth_required = should_require_auth(
+        host,
+        require_on_loopback=bool(_dashboard_config.get("require_auth_on_loopback", False)),
+    )
 
     # ``--insecure`` no longer disables the auth gate (June 2026 hardening:
     # the hermes-0day MCP-persistence campaign abused unauthenticated public

@@ -101,6 +101,13 @@ def test_should_require_auth_truth_table(host, allow_public, expected):
     assert should_require_auth(host, allow_public) is expected
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+def test_should_require_auth_can_force_gate_on_loopback(host):
+    from hermes_cli.web_server import should_require_auth
+
+    assert should_require_auth(host, require_on_loopback=True) is True
+
+
 # ---------------------------------------------------------------------------
 # start_server stashes auth_required on app.state (Task 0.3)
 # ---------------------------------------------------------------------------
@@ -174,6 +181,51 @@ def test_start_server_loopback_sets_auth_required_false(monkeypatch):
         open_browser=False, allow_public=False,
     )
     assert web_server.app.state.auth_required is False
+
+
+def test_start_server_can_require_auth_on_loopback(monkeypatch):
+    """A tunneled loopback backend can retain the normal OAuth gate."""
+    from hermes_cli.dashboard_auth import clear_providers, register_provider
+    from tests.hermes_cli.conftest_dashboard_auth import StubAuthProvider
+
+    clear_providers()
+    register_provider(StubAuthProvider())
+    captured = _stub_uvicorn_run(monkeypatch)
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config",
+        lambda: {"dashboard": {"require_auth_on_loopback": True}},
+    )
+    try:
+        web_server.app.state.auth_required = None
+        web_server.start_server(
+            host="127.0.0.1", port=9119,
+            open_browser=False, allow_public=False,
+        )
+        assert web_server.app.state.auth_required is True
+        assert captured["kwargs"].get("proxy_headers") is True
+    finally:
+        clear_providers()
+
+
+@pytest.mark.parametrize("allow_public", [False, True])
+def test_start_server_forced_loopback_auth_without_provider_fails_closed(
+    monkeypatch, allow_public,
+):
+    from hermes_cli.dashboard_auth import clear_providers
+
+    clear_providers()
+    _stub_uvicorn_run(monkeypatch)
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config",
+        lambda: {"dashboard": {"require_auth_on_loopback": True}},
+    )
+    web_server.app.state.auth_required = None
+    with pytest.raises(SystemExit, match=r"no auth providers"):
+        web_server.start_server(
+            host="127.0.0.1", port=9119,
+            open_browser=False, allow_public=allow_public,
+        )
+    assert web_server.app.state.auth_required is True
 
 
 def test_start_server_insecure_public_no_longer_bypasses_gate(monkeypatch):
