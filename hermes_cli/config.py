@@ -3245,9 +3245,17 @@ DEFAULT_CONFIG = {
         # upstream installer is not appropriate for the machine, for example
         # on non-admin accounts where `/Applications` is not writable.
         "refresh_cua_driver": True,
-        # Optional loopback HTTP(S) status endpoints that must recover after
-        # update restart handling. Redirects are rejected by the updater.
+        # HTTP(S) loopback endpoints returning HTTP 200 with valid JSON.
+        # Probed after an update restarts local services; redirects are rejected.
         "health_urls": [],
+        # Optional protected-fleet coordination.  Standalone preserves the
+        # existing updater; authority publishes one verified protected ref;
+        # consumer only fast-forwards to that exact ref.
+        "protected_fleet": {
+            "role": "standalone",
+            "remote": "",
+            "branch": "",
+        },
     },
 
     # Language Server Protocol — semantic diagnostics from real

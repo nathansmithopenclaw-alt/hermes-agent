@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import fnmatch
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,55 @@ DEFAULT_DERIVE_IGNORE_GLOBS = ("execution-reports/*", "website/*")
 
 class UpdateProtectionError(RuntimeError):
     """Raised when protected update setup or verification fails."""
+
+
+@dataclass(frozen=True)
+class ProtectedFleetPolicy:
+    """Optional authority/consumer policy for one canonical protected ref."""
+
+    role: str = "standalone"
+    remote: Optional[str] = None
+    branch: Optional[str] = None
+
+
+_SAFE_REMOTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_INVALID_BRANCH_PARTS = ("..", "@{", "\\", " ", "~", "^", ":", "?", "*", "[")
+
+
+def parse_protected_fleet_policy(
+    raw: Any,
+    *,
+    protected_branch: Optional[str],
+) -> ProtectedFleetPolicy:
+    """Validate the optional ``updates.protected_fleet`` mapping."""
+    if raw in (None, {}):
+        return ProtectedFleetPolicy()
+    if not isinstance(raw, dict):
+        raise UpdateProtectionError("updates.protected_fleet must be a mapping")
+
+    role = str(raw.get("role", "standalone")).strip().lower()
+    if role not in {"standalone", "authority", "consumer"}:
+        raise UpdateProtectionError(
+            "updates.protected_fleet.role must be standalone, authority, or consumer"
+        )
+    if role == "standalone":
+        return ProtectedFleetPolicy()
+
+    remote = str(raw.get("remote", "")).strip()
+    if not _SAFE_REMOTE_NAME.fullmatch(remote):
+        raise UpdateProtectionError(
+            "updates.protected_fleet.remote must name a configured Git remote"
+        )
+    branch = str(raw.get("branch") or protected_branch or "").strip()
+    if (
+        not branch
+        or branch.startswith("-")
+        or branch.startswith("/")
+        or branch.endswith(("/", ".", ".lock"))
+        or any(part in branch for part in _INVALID_BRANCH_PARTS)
+    ):
+        raise UpdateProtectionError("updates.protected_fleet.branch is not a safe Git branch")
+    return ProtectedFleetPolicy(role=role, remote=remote, branch=branch)
 
 
 @dataclass(frozen=True)
@@ -113,7 +163,9 @@ def _as_tuple(value: Any, field_name: str) -> tuple[str, ...]:
     if value is None:
         return ()
     if isinstance(value, str):
-        return (value,)
+        if not value.strip():
+            raise UpdateProtectionError(f"{field_name} entries must be non-empty strings")
+        return (value.strip(),)
     if not isinstance(value, list):
         raise UpdateProtectionError(f"{field_name} must be a string or list")
     result: list[str] = []
@@ -715,6 +767,308 @@ def should_block_destructive_update(
             reasons.append("manifest declares required local checks")
 
     return bool(reasons), reasons
+
+
+def assert_manifest_covers_local_commits(
+    manifest: LocalPatchManifest,
+    cwd: Path,
+    *,
+    git_cmd: Optional[list[str]] = None,
+    branch: Optional[str] = None,
+    upstream: Optional[str] = None,
+) -> None:
+    """Fail if a non-merge local commit is absent from ``required_commits``."""
+    git_cmd = git_cmd or ["git"]
+    target_branch = branch or manifest.protected_branch
+    if not target_branch:
+        raise UpdateProtectionError("Manifest coverage requires a protected branch")
+    upstream_ref = upstream or manifest.upstream_branch
+    commits = _run_git(
+        git_cmd,
+        cwd,
+        ["rev-list", "--no-merges", f"{upstream_ref}..{target_branch}"],
+        check=False,
+    )
+    if commits.returncode != 0:
+        detail = (commits.stderr or commits.stdout).strip()
+        raise UpdateProtectionError(f"Unable to inspect protected commits: {detail}")
+    required = tuple(manifest.required_commits)
+    missing = [
+        sha
+        for sha in commits.stdout.splitlines()
+        if sha and not any(sha.startswith(prefix) for prefix in required)
+    ]
+    if missing:
+        rendered = ", ".join(sha[:12] for sha in missing[:8])
+        raise UpdateProtectionError(
+            "Protected branch contains non-merge commit(s) not covered by required_commits: "
+            f"{rendered}. Run: hermes update --derive-manifest"
+        )
+
+
+def _canonical_remote_ref(remote: str, branch: str) -> str:
+    return f"refs/remotes/{remote}/{branch}"
+
+
+def _fetch_canonical_branch(
+    cwd: Path,
+    git_cmd: list[str],
+    *,
+    remote: str,
+    branch: str,
+) -> str:
+    remote_ref = _canonical_remote_ref(remote, branch)
+    fetched = _run_git(
+        git_cmd,
+        cwd,
+        ["fetch", remote, f"+refs/heads/{branch}:{remote_ref}"],
+        check=False,
+    )
+    if fetched.returncode != 0:
+        detail = (fetched.stderr or fetched.stdout).strip()
+        raise UpdateProtectionError(
+            f"Unable to fetch canonical protected branch {remote}/{branch}: {detail}"
+        )
+    return remote_ref
+
+
+def prepare_canonical_authority(
+    manifest: LocalPatchManifest,
+    cwd: Path,
+    *,
+    remote: str,
+    canonical_branch: str,
+    git_cmd: Optional[list[str]] = None,
+) -> str:
+    """Fetch and lock the remote tip before an authority creates an update."""
+    policy = parse_protected_fleet_policy(
+        {"role": "authority", "remote": remote, "branch": canonical_branch},
+        protected_branch=manifest.protected_branch,
+    )
+    git_cmd = git_cmd or ["git"]
+    target_branch = manifest.protected_branch
+    if not target_branch:
+        raise UpdateProtectionError("Canonical authority requires a protected branch")
+    remote_ref = _fetch_canonical_branch(
+        cwd,
+        git_cmd,
+        remote=policy.remote or "",
+        branch=policy.branch or "",
+    )
+    ancestry = _run_git(
+        git_cmd,
+        cwd,
+        ["merge-base", "--is-ancestor", remote_ref, target_branch],
+        check=False,
+    )
+    if ancestry.returncode != 0:
+        raise UpdateProtectionError(
+            f"Canonical remote {remote}/{canonical_branch} is not an ancestor of "
+            f"{target_branch}; refusing to overwrite divergent history"
+        )
+    assert_manifest_covers_local_commits(manifest, cwd, git_cmd=git_cmd)
+    return _run_git(git_cmd, cwd, ["rev-parse", remote_ref], check=True).stdout.strip()
+
+
+def publish_canonical_authority(
+    cwd: Path,
+    *,
+    remote: str,
+    canonical_branch: str,
+    expected_remote_sha: str,
+    git_cmd: Optional[list[str]] = None,
+    local_branch: Optional[str] = None,
+) -> str:
+    """Publish one verified authority commit with a stale-writer lease."""
+    policy = parse_protected_fleet_policy(
+        {"role": "authority", "remote": remote, "branch": canonical_branch},
+        protected_branch=local_branch or canonical_branch,
+    )
+    git_cmd = git_cmd or ["git"]
+    source_branch = local_branch or canonical_branch
+    published_sha = _run_git(
+        git_cmd,
+        cwd,
+        ["rev-parse", source_branch],
+        check=True,
+    ).stdout.strip()
+    pushed = _run_git(
+        git_cmd,
+        cwd,
+        [
+            "push",
+            f"--force-with-lease=refs/heads/{policy.branch}:{expected_remote_sha}",
+            policy.remote or "",
+            f"refs/heads/{source_branch}:refs/heads/{policy.branch}",
+        ],
+        check=False,
+    )
+    if pushed.returncode != 0:
+        detail = (pushed.stderr or pushed.stdout).strip()
+        raise UpdateProtectionError(
+            "Canonical protected publish failed its lease; the remote was not overwritten. "
+            f"{detail}"
+        )
+    return published_sha
+
+
+def planned_canonical_consumer_commands(
+    branch: str,
+    remote: str,
+    canonical_branch: str,
+) -> tuple[tuple[str, ...], ...]:
+    remote_ref = f"{remote}/{canonical_branch}"
+    return (
+        ("git", "fetch", remote, canonical_branch),
+        ("git", "merge-base", "--is-ancestor", branch, remote_ref),
+        ("git", "worktree", "add", "--detach", "<temp-worktree-dir>", remote_ref),
+        ("manifest-checks",),
+        ("git", "checkout", branch),
+        ("git", "merge", "--ff-only", remote_ref),
+        ("git", "worktree", "remove", "--force", "<temp-worktree-dir>"),
+        ("git", "worktree", "prune"),
+    )
+
+
+def planned_canonical_authority_commands(
+    remote: str,
+    canonical_branch: str,
+) -> tuple[tuple[tuple[str, ...], ...], tuple[str, ...]]:
+    """Return preflight and publication placeholders for a dry run."""
+    preflight = (
+        ("git", "fetch", remote, canonical_branch),
+        ("verify", "manifest", "coverage", "for", "non-merge", "local", "commits"),
+    )
+    publish = ("git", "push", "--force-with-lease", remote, canonical_branch)
+    return preflight, publish
+
+
+def run_canonical_consumer_update(
+    manifest: LocalPatchManifest,
+    cwd: Path,
+    *,
+    remote: str,
+    canonical_branch: str,
+    git_cmd: Optional[list[str]] = None,
+    dry_run: bool = False,
+    fetch: bool = True,
+    python_executable: Optional[str] = None,
+) -> ProtectedUpdateResult:
+    """Verify the canonical commit in isolation, then fast-forward only."""
+    from hermes_constants import get_hermes_home
+
+    policy = parse_protected_fleet_policy(
+        {"role": "consumer", "remote": remote, "branch": canonical_branch},
+        protected_branch=manifest.protected_branch,
+    )
+    git_cmd = git_cmd or ["git"]
+    target_branch = manifest.protected_branch
+    if not target_branch:
+        raise UpdateProtectionError("Canonical consumer requires a protected branch")
+    commands = planned_canonical_consumer_commands(
+        target_branch,
+        policy.remote or "",
+        policy.branch or "",
+    )
+    if dry_run:
+        return ProtectedUpdateResult(
+            branch=target_branch,
+            upstream=f"{policy.remote}/{policy.branch}",
+            strategy="ff-only",
+            dry_run=True,
+            isolation="worktree",
+            commands=commands,
+        )
+
+    status = _run_git(git_cmd, cwd, ["status", "--porcelain"], check=True)
+    if status.stdout.strip():
+        raise UpdateProtectionError(
+            "Canonical consumer refuses to run with uncommitted changes"
+        )
+    if fetch:
+        remote_ref = _fetch_canonical_branch(
+            cwd,
+            git_cmd,
+            remote=policy.remote or "",
+            branch=policy.branch or "",
+        )
+    else:
+        remote_ref = _canonical_remote_ref(policy.remote or "", policy.branch or "")
+
+    ancestry = _run_git(
+        git_cmd,
+        cwd,
+        ["merge-base", "--is-ancestor", target_branch, remote_ref],
+        check=False,
+    )
+    if ancestry.returncode != 0:
+        raise UpdateProtectionError(
+            f"Canonical consumer can only fast-forward {target_branch} to "
+            f"{policy.remote}/{policy.branch}; local history has diverged"
+        )
+
+    snapshot = _create_update_snapshot(
+        cwd,
+        git_cmd,
+        upstream=manifest.upstream_branch,
+        branch=target_branch,
+        ref_source=target_branch,
+    )
+    worktree_root = get_hermes_home() / "update-worktrees"
+    worktree_root.mkdir(parents=True, exist_ok=True)
+    temp_name = _temp_update_branch_name(target_branch).replace("/", "-")
+    temp_worktree = worktree_root / f"consumer-{temp_name}"
+    worktree_created = False
+    checks: tuple[CheckResult, ...] = ()
+    try:
+        _run_git(
+            git_cmd,
+            cwd,
+            ["worktree", "add", "--detach", str(temp_worktree), remote_ref],
+            check=True,
+        )
+        worktree_created = True
+        checks = tuple(
+            run_manifest_checks(
+                manifest,
+                temp_worktree,
+                git_cmd=git_cmd,
+                python_executable=python_executable,
+            )
+        )
+        failed = [check for check in checks if not check.ok]
+        if failed:
+            summary = "; ".join(f"{check.name}: {check.detail}" for check in failed)
+            raise UpdateProtectionError(
+                "Canonical consumer verification failed; live checkout was not changed: "
+                f"{summary}"
+            )
+        _run_git(git_cmd, cwd, ["checkout", target_branch], check=True)
+        ff = _run_git(git_cmd, cwd, ["merge", "--ff-only", remote_ref], check=False)
+        if ff.returncode != 0:
+            detail = (ff.stderr or ff.stdout).strip()
+            raise UpdateProtectionError(
+                f"Canonical consumer fast-forward failed; live checkout was not force-updated. {detail}"
+            )
+        return ProtectedUpdateResult(
+            branch=target_branch,
+            upstream=f"{policy.remote}/{policy.branch}",
+            strategy="ff-only",
+            dry_run=False,
+            isolation="worktree",
+            commands=commands,
+            checks=checks,
+            snapshot_ref=snapshot.ref,
+        )
+    finally:
+        if worktree_created:
+            _run_git(
+                git_cmd,
+                cwd,
+                ["worktree", "remove", "--force", str(temp_worktree)],
+                check=False,
+            )
+        _run_git(git_cmd, cwd, ["worktree", "prune"], check=False)
 
 
 def planned_protected_update_commands(

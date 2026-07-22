@@ -60,6 +60,21 @@ def _assert_no_protected_update_worktree_residue(
             assert list(update_worktrees.iterdir()) == []
 
 
+def test_filter_protected_update_status_ignores_managed_install_marker():
+    status = "?? .install_method\n"
+
+    assert hermes_main._filter_protected_update_status(status) == ()
+
+
+def test_filter_protected_update_status_keeps_real_source_changes():
+    status = "?? .install_method\n M hermes_cli/main.py\n?? local-feature.py\n"
+
+    assert hermes_main._filter_protected_update_status(status) == (
+        " M hermes_cli/main.py",
+        "?? local-feature.py",
+    )
+
+
 def _make_repo_with_origin(tmp_path: Path) -> tuple[Path, Path]:
     if shutil.which("git") is None:
         pytest.skip("git is required for update protection tests")
@@ -106,6 +121,14 @@ required_tests:
     assert manifest.required_files == ("hermes_cli/continuity.py",)
     assert manifest.required_imports == ("hermes_cli.continuity",)
     assert manifest.required_commands == ("handoff",)
+
+
+def test_load_manifest_rejects_empty_scalar_check(tmp_path):
+    manifest_path = tmp_path / "update-protection.yaml"
+    manifest_path.write_text('required_commits: ""\n', encoding="utf-8")
+
+    with pytest.raises(UpdateProtectionError, match="non-empty strings"):
+        load_manifest(manifest_path)
 
 
 def test_run_manifest_checks_files_imports_and_commands(tmp_path, monkeypatch):
@@ -529,6 +552,70 @@ def test_cmd_update_preserve_local_worktree_dry_run_does_not_fetch(
     assert "Protected update dry run" in out
     assert "git worktree add -b <temp-merge-branch> <temp-worktree-dir> smith-crafts/live" in out
     assert "git merge --ff-only <temp-merge-branch>" in out
+
+
+def test_cmd_update_manifest_policy_enables_dry_run_without_preserve_flag(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    (tmp_path / ".git").mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    manifest_path = home / "update-protection.yaml"
+    manifest_path.write_text(
+        "protected_branch: smith-crafts/live\n"
+        "upstream_branch: origin/main\n"
+        "strategy: merge\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(hermes_main, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        hermes_main,
+        "_run_pre_update_backup",
+        lambda args: pytest.fail("dry-run must not create a backup"),
+    )
+
+    import hermes_cli.update_protection as update_protection
+
+    protected_calls = []
+
+    def fake_protected_update(*args, **kwargs):
+        protected_calls.append(kwargs)
+        return ProtectedUpdateResult(
+            branch="smith-crafts/live",
+            upstream="origin/main",
+            strategy="merge",
+            dry_run=True,
+            isolation=kwargs["isolation"],
+        )
+
+    monkeypatch.setattr(update_protection, "run_protected_update", fake_protected_update)
+
+    hermes_main.cmd_update(
+        SimpleNamespace(
+            preserve_local=False,
+            harvest=False,
+            dry_run=True,
+            worktree=False,
+            force_destructive_update=False,
+        )
+    )
+
+    assert protected_calls == [
+        {
+            "git_cmd": ["git"],
+            "branch": None,
+            "upstream": None,
+            "strategy": None,
+            "isolation": "worktree",
+            "dry_run": True,
+            "fetch": False,
+            "python_executable": sys.executable,
+        }
+    ]
+    assert "Protected update dry run" in capsys.readouterr().out
 
 
 def test_cmd_update_preserve_local_refuses_dirty_tree_without_harvest(

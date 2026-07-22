@@ -9936,6 +9936,58 @@ def _manifest_for_protected_update(args, existing_manifest):
     )
 
 
+def _resolve_protected_update_policy(args):
+    """Resolve manifest-driven protection once for dry-run and live paths."""
+    from hermes_cli.update_protection import (
+        ProtectedFleetPolicy,
+        UpdateProtectionError,
+        parse_protected_fleet_policy,
+    )
+
+    protection_manifest = _load_update_protection_manifest_for_update(args)
+    force_destructive = bool(getattr(args, "force_destructive_update", False))
+    explicitly_protected = bool(
+        getattr(args, "preserve_local", False) or getattr(args, "harvest", False)
+    )
+    protected_update_requested = bool(
+        explicitly_protected
+        or (protection_manifest is not None and not force_destructive)
+    )
+    if protected_update_requested:
+        protection_manifest = _manifest_for_protected_update(args, protection_manifest)
+
+    fleet_policy = ProtectedFleetPolicy()
+    try:
+        from hermes_cli.config import load_config
+
+        config = load_config() or {}
+        updates = config.get("updates", {}) if isinstance(config, dict) else {}
+        raw_fleet = updates.get("protected_fleet") if isinstance(updates, dict) else None
+        fleet_policy = parse_protected_fleet_policy(
+            raw_fleet,
+            protected_branch=(
+                protection_manifest.protected_branch
+                if protection_manifest is not None
+                else None
+            ),
+        )
+    except UpdateProtectionError as exc:
+        print(f"✗ Protected fleet policy error: {exc}")
+        sys.exit(1)
+
+    if (
+        fleet_policy.role != "standalone"
+        and protection_manifest is None
+        and not force_destructive
+    ):
+        print(
+            "✗ Protected fleet role requires update-protection.yaml; "
+            "refusing a raw update."
+        )
+        sys.exit(1)
+    return protection_manifest, protected_update_requested, fleet_policy
+
+
 def cmd_update(args):
     """Update Hermes Agent to the latest version.
 
@@ -10056,6 +10108,22 @@ def _cmd_update_pip(args):
         sys.exit(1)
 
     print("✓ Update complete! Restart hermes to use the new version.")
+
+
+_PROTECTED_UPDATE_MANAGED_METADATA = frozenset({".install_method"})
+
+
+def _filter_protected_update_status(status_output: str) -> tuple[str, ...]:
+    """Return real dirty-tree entries, excluding managed root metadata."""
+    dirty: list[str] = []
+    for entry in status_output.splitlines():
+        if not entry:
+            continue
+        path = entry[3:] if len(entry) >= 4 else ""
+        if path in _PROTECTED_UPDATE_MANAGED_METADATA:
+            continue
+        dirty.append(entry)
+    return tuple(dirty)
 
 
 def _rollback_failed_protected_activation(protected_result, git_cmd: list[str]) -> bool:
@@ -10186,33 +10254,58 @@ def _cmd_update_impl(args, gateway_mode: bool):
         _print_derive_manifest_summary(result)
         return
 
+    protection_manifest, protected_update_requested, fleet_policy = (
+        _resolve_protected_update_policy(args)
+    )
+
     if bool(getattr(args, "dry_run", False)):
-        if not bool(getattr(args, "preserve_local", False)):
+        if not protected_update_requested:
             print("✗ --dry-run is only supported with --preserve-local.")
             sys.exit(1)
 
         from hermes_cli.update_protection import (
             UpdateProtectionError,
+            planned_canonical_authority_commands,
+            run_canonical_consumer_update,
             run_protected_update,
         )
 
-        protection_manifest = _manifest_for_protected_update(
-            args,
-            _load_update_protection_manifest_for_update(args),
-        )
         try:
-            protected_result = run_protected_update(
-                protection_manifest,
-                PROJECT_ROOT,
-                git_cmd=git_cmd,
-                branch=getattr(args, "local_branch", None),
-                upstream=getattr(args, "upstream_branch", None),
-                strategy=getattr(args, "update_strategy", None),
-                isolation="worktree" if bool(getattr(args, "worktree", False)) else "in_place",
-                dry_run=True,
-                fetch=False,
-                python_executable=sys.executable,
-            )
+            if fleet_policy.role == "consumer":
+                protected_result = run_canonical_consumer_update(
+                    protection_manifest,
+                    PROJECT_ROOT,
+                    remote=fleet_policy.remote,
+                    canonical_branch=fleet_policy.branch,
+                    git_cmd=git_cmd,
+                    dry_run=True,
+                    fetch=False,
+                    python_executable=sys.executable,
+                )
+            else:
+                protected_result = run_protected_update(
+                    protection_manifest,
+                    PROJECT_ROOT,
+                    git_cmd=git_cmd,
+                    branch=getattr(args, "local_branch", None),
+                    upstream=getattr(args, "upstream_branch", None),
+                    strategy=getattr(args, "update_strategy", None),
+                    isolation="worktree",
+                    dry_run=True,
+                    fetch=False,
+                    python_executable=sys.executable,
+                )
+                if fleet_policy.role == "authority":
+                    from dataclasses import replace
+
+                    preflight, publish = planned_canonical_authority_commands(
+                        fleet_policy.remote,
+                        fleet_policy.branch,
+                    )
+                    protected_result = replace(
+                        protected_result,
+                        commands=preflight + protected_result.commands + (publish,),
+                    )
         except UpdateProtectionError as exc:
             print(f"✗ Protected update failed: {exc}")
             sys.exit(1)
@@ -10323,21 +10416,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
     # before branch selection/fetch so Desktop's ordinary `hermes update --yes`
     # invocation fetches the manifest's upstream instead of a local-only
     # protected branch.
-    protection_manifest = _load_update_protection_manifest_for_update(args)
-    explicitly_protected = bool(
-        getattr(args, "preserve_local", False) or getattr(args, "harvest", False)
-    )
-    protected_update_requested = bool(
-        explicitly_protected
-        or (
-            protection_manifest is not None
-            and not bool(getattr(args, "force_destructive_update", False))
-        )
-    )
-    if protected_update_requested:
-        protection_manifest = _manifest_for_protected_update(args, protection_manifest)
     protected_update_completed = False
     protected_result = None
+    authority_expected_remote_sha = None
 
     # Fetch and pull
     try:
@@ -10403,6 +10484,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
             from hermes_cli.update_protection import (
                 UpdateProtectionError,
                 harvest_local_changes,
+                prepare_canonical_authority,
+                run_canonical_consumer_update,
                 run_protected_update,
             )
 
@@ -10414,7 +10497,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 text=True,
                 check=True,
             )
-            if status_result.stdout.strip():
+            if _filter_protected_update_status(status_result.stdout):
                 if not bool(getattr(args, "harvest", False)):
                     _print_protected_update_dirty_refusal()
                     sys.exit(1)
@@ -10445,20 +10528,40 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     sys.exit(1)
 
             try:
-                protected_result = run_protected_update(
-                    protection_manifest,
-                    PROJECT_ROOT,
-                    git_cmd=git_cmd,
-                    branch=getattr(args, "local_branch", None),
-                    upstream=getattr(args, "upstream_branch", None),
-                    strategy=getattr(args, "update_strategy", None),
-                    # Protected installations always resolve in an isolated
-                    # worktree. Activation occurs only after manifest checks.
-                    isolation="worktree",
-                    dry_run=bool(getattr(args, "dry_run", False)),
-                    fetch=False,
-                    python_executable=sys.executable,
-                )
+                if fleet_policy.role == "authority":
+                    authority_expected_remote_sha = prepare_canonical_authority(
+                        protection_manifest,
+                        PROJECT_ROOT,
+                        remote=fleet_policy.remote,
+                        canonical_branch=fleet_policy.branch,
+                        git_cmd=git_cmd,
+                    )
+                if fleet_policy.role == "consumer":
+                    protected_result = run_canonical_consumer_update(
+                        protection_manifest,
+                        PROJECT_ROOT,
+                        remote=fleet_policy.remote,
+                        canonical_branch=fleet_policy.branch,
+                        git_cmd=git_cmd,
+                        dry_run=False,
+                        fetch=True,
+                        python_executable=sys.executable,
+                    )
+                else:
+                    protected_result = run_protected_update(
+                        protection_manifest,
+                        PROJECT_ROOT,
+                        git_cmd=git_cmd,
+                        branch=getattr(args, "local_branch", None),
+                        upstream=getattr(args, "upstream_branch", None),
+                        strategy=getattr(args, "update_strategy", None),
+                        # Protected installations always resolve in an isolated
+                        # worktree. Activation occurs only after manifest checks.
+                        isolation="worktree",
+                        dry_run=False,
+                        fetch=False,
+                        python_executable=sys.executable,
+                    )
             except UpdateProtectionError as exc:
                 print(f"✗ Protected update failed: {exc}")
                 sys.exit(1)
@@ -11953,6 +12056,24 @@ def _cmd_update_impl(args, gateway_mode: bool):
             _kill_stale_dashboard_processes()
 
         _verify_configured_update_health_urls()
+
+        if fleet_policy.role == "authority" and protected_result is not None:
+            from hermes_cli.update_protection import publish_canonical_authority
+
+            if not authority_expected_remote_sha:
+                raise RuntimeError("Canonical authority preflight did not record a remote lease")
+            published_sha = publish_canonical_authority(
+                PROJECT_ROOT,
+                remote=fleet_policy.remote,
+                canonical_branch=fleet_policy.branch,
+                expected_remote_sha=authority_expected_remote_sha,
+                git_cmd=git_cmd,
+                local_branch=protected_result.branch,
+            )
+            print(
+                f"  ✓ Published canonical protected update: "
+                f"{fleet_policy.remote}/{fleet_policy.branch} at {published_sha[:12]}"
+            )
 
         print()
         print("Tip: You can now select a provider and model:")

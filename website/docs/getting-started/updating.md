@@ -68,7 +68,9 @@ Want to know if an update is available before pulling? Run `hermes update --chec
 
 Raw `hermes update` is designed for normal installs that track upstream `main`.
 If your checkout intentionally carries local commits or local features, put
-those requirements in `~/.hermes/update-protection.yaml` and update with:
+those requirements in `~/.hermes/update-protection.yaml`. A valid manifest is
+installation policy: ordinary CLI, gateway, and Desktop updates automatically
+use isolated protected integration. You may still request the mode explicitly:
 
 ```bash
 hermes update --preserve-local
@@ -76,11 +78,11 @@ hermes update --preserve-local
 
 The protected workflow fetches upstream, checks out the configured local branch,
 rebases or merges upstream onto it, then runs the manifest checks before the
-normal dependency install and gateway restart steps continue. Preview the git
-steps without changing files:
+normal dependency install and gateway restart steps continue. Preview the exact
+ordinary update policy without changing files:
 
 ```bash
-hermes update --preserve-local --dry-run
+hermes update --dry-run
 ```
 
 Example manifest:
@@ -101,10 +103,45 @@ required_tests:
   - tests/cli/test_continuity.py
 ```
 
-If a manifest is active, or if a raw update would need to discard local commits,
-Hermes refuses the destructive reset path and points you at
-`--preserve-local`. `--force-destructive-update` keeps the legacy behavior for
-cases where you explicitly want to throw away local source changes.
+If a manifest is active, Hermes never enters the destructive reset path unless
+you explicitly pass `--force-destructive-update`. Managed installer metadata
+such as the root `.install_method` marker does not make the protected checkout
+dirty; real source changes still fail closed and must be committed or harvested.
+
+#### One authority and read-only consumers
+
+Several protected installations can consume one canonical verified commit
+instead of creating independent merge commits. Configure the installation that
+may integrate upstream as the authority:
+
+```yaml
+updates:
+  protected_fleet:
+    role: authority
+    remote: fork
+    branch: smith-crafts/live
+```
+
+Configure each other installation as a consumer:
+
+```yaml
+updates:
+  protected_fleet:
+    role: consumer
+    remote: fork
+    branch: smith-crafts/live
+```
+
+The authority verifies the update and runtime health before publishing with a
+Git lease. A consumer verifies that exact canonical commit in an isolated
+worktree and then fast-forwards only; divergence is never merged or reset. In a
+remote Desktop, update **Connected backend** first, then **This Mac**. The
+default role is `standalone`, which preserves normal single-install behavior.
+
+Before publishing, an authority also requires every non-merge commit carried
+outside the upstream branch to appear in the manifest's `required_commits`.
+After adding a new local feature commit, run `hermes update --derive-manifest`
+and distribute the refreshed manifest before the next protected update.
 
 ### Full pre-update backup: `--backup`
 
