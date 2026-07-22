@@ -933,6 +933,8 @@ export interface ActionResponse {
   name: string
   ok: boolean
   pid: number
+  operation_id?: string
+  protected_fleet_role?: 'standalone' | 'authority' | 'consumer'
 }
 
 export interface ActionStatusResponse {
@@ -941,6 +943,9 @@ export interface ActionStatusResponse {
   name: string
   pid: number | null
   running: boolean
+  operation_id?: string
+  state?: 'pending' | 'running' | 'succeeded' | 'failed'
+  error?: string | null
 }
 
 export interface BackendUpdateCommit {
@@ -962,6 +967,10 @@ export interface BackendUpdateCheckResponse {
   update_command: string | null
   message: string | null
   commits?: BackendUpdateCommit[]
+  protected_fleet_role?: 'standalone' | 'authority' | 'consumer'
+  canonical_synced?: boolean
+  canonical_sha?: string | null
+  current_sha?: string | null
 }
 
 export interface AuxiliaryTaskAssignment {

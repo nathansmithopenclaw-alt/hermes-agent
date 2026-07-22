@@ -119,6 +119,13 @@ import { createLinkTitleWindow, guardLinkTitleSession, readLinkTitleWindowTitle 
 import { ensureMainWindow } from './main-window-lifecycle'
 import { serializeJsonBody, setJsonRequestHeaders } from './oauth-net-request'
 import { createKeepAwake } from './power-save'
+import {
+  buildProtectedFleetConfigArgs,
+  buildProtectedFleetConfigEnv,
+  buildProtectedFleetFetchArgs,
+  parseProtectedFleetConfigOutput,
+  type ProtectedFleetUpdateTarget
+} from './protected-fleet-update-target'
 import { decideProfileDeleteAction, profileNameFromDeleteRequest, resolveRouteProfile } from './profile-delete-routing'
 import * as remoteLifecycle from './remote-lifecycle'
 import { RemoteLivenessTracker, RemoteRevalidationCoordinator, revalidateRemoteConnection } from './remote-liveness'
@@ -2193,6 +2200,55 @@ function runGit(args, options: any = {}): Promise<{ code: number; stdout: string
   })
 }
 
+function runCommandCapture(command, args, options: any = {}) {
+  return new Promise<string>((resolve, reject) => {
+    execFile(
+      command,
+      args,
+      {
+        cwd: options.cwd,
+        env: options.env,
+        timeout: options.timeout || 15_000,
+        windowsHide: true,
+        maxBuffer: 1024 * 1024
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(String(stderr || '').trim() || error.message))
+          return
+        }
+        resolve(String(stdout || ''))
+      }
+    )
+  })
+}
+
+async function readProtectedFleetUpdateTarget(updateRoot): Promise<ProtectedFleetUpdateTarget | null> {
+  const backend = createPythonBackend(
+    updateRoot,
+    `Hermes config at ${updateRoot}`,
+    buildProtectedFleetConfigArgs(readActiveDesktopProfile())
+  )
+
+  if (!backend) {
+    throw new Error(`Hermes config runtime is unavailable at ${updateRoot}`)
+  }
+
+  let output: string
+
+  try {
+    output = await runCommandCapture(backend.command, backend.args, {
+      cwd: backend.root,
+      env: buildProtectedFleetConfigEnv(process.env, HERMES_HOME, backend.env)
+    })
+  } catch (error) {
+    rememberLog(`[updates] protected fleet config unavailable: ${error.message}`)
+    throw new Error(`Unable to load protected fleet config: ${error.message}`)
+  }
+
+  return parseProtectedFleetConfigOutput(output)
+}
+
 const firstLine = text => (text || '').split('\n').find(Boolean) || ''
 
 async function getOriginUrl(updateRoot) {
@@ -2254,8 +2310,15 @@ async function checkUpdates() {
     }
   }
 
-  branch = await resolveHealedBranch(updateRoot, branch)
-  const originUrl = await getOriginUrl(updateRoot)
+  const protectedFleetTarget = await readProtectedFleetUpdateTarget(updateRoot)
+
+  if (protectedFleetTarget) {
+    branch = protectedFleetTarget.branch
+  } else {
+    branch = await resolveHealedBranch(updateRoot, branch)
+  }
+
+  const originUrl = protectedFleetTarget ? '' : await getOriginUrl(updateRoot)
 
   if (isOfficialSshRemote(originUrl)) {
     const git = args => runGit(args, { cwd: updateRoot }).then(r => r.stdout.trim())
@@ -2294,7 +2357,10 @@ async function checkUpdates() {
     }
   }
 
-  const fetched = await runGit(['fetch', '--quiet', 'origin', branch], { cwd: updateRoot })
+  const fetched = await runGit(
+    protectedFleetTarget ? buildProtectedFleetFetchArgs(protectedFleetTarget) : ['fetch', '--quiet', 'origin', branch],
+    { cwd: updateRoot }
+  )
 
   if (fetched.code !== 0) {
     return {
@@ -2308,16 +2374,17 @@ async function checkUpdates() {
   }
 
   const git = args => runGit(args, { cwd: updateRoot }).then(r => r.stdout.trim())
+  const targetRef = protectedFleetTarget?.targetRef || `origin/${branch}`
 
   const [currentSha, targetSha, dirtyStr, currentBranch, shallowStr, mergeBaseStr] = await Promise.all([
     git(['rev-parse', 'HEAD']),
-    git(['rev-parse', `origin/${branch}`]),
+    git(['rev-parse', targetRef]),
     git(['status', '--porcelain']),
     git(['rev-parse', '--abbrev-ref', 'HEAD']),
     git(['rev-parse', '--is-shallow-repository']),
     // merge-base exits non-zero with empty stdout when HEAD shares no common
     // ancestor with the freshly fetched tip — exactly the shallow-clone case.
-    git(['merge-base', 'HEAD', `origin/${branch}`])
+    git(['merge-base', 'HEAD', targetRef])
   ])
 
   const isShallow = shallowStr === 'true'
@@ -2328,7 +2395,7 @@ async function checkUpdates() {
   // (thousands of commits, see #51922) and resolveBehindCount discards the
   // result anyway in favour of a SHA compare — so skip the expensive query.
   const countStr = shouldCountCommits({ isShallow, hasMergeBase })
-    ? await git(['rev-list', `HEAD..origin/${branch}`, '--count'])
+    ? await git(['rev-list', `HEAD..${targetRef}`, '--count'])
     : ''
 
   const behind = resolveBehindCount({
@@ -2339,7 +2406,7 @@ async function checkUpdates() {
     hasMergeBase
   })
 
-  const commits = behind > 0 ? await readCommitLog(updateRoot, branch) : []
+  const commits = behind > 0 ? await readCommitLog(updateRoot, targetRef) : []
 
   return {
     supported: true,
@@ -2355,12 +2422,12 @@ async function checkUpdates() {
   }
 }
 
-async function readCommitLog(cwd, branch) {
+async function readCommitLog(cwd, targetRef) {
   const SEP = '\x1f'
   const REC = '\x1e'
 
   const { stdout } = await runGit(
-    ['log', `HEAD..origin/${branch}`, `--pretty=format:%H${SEP}%s${SEP}%an${SEP}%at${REC}`, '-n', '40'],
+    ['log', `HEAD..${targetRef}`, `--pretty=format:%H${SEP}%s${SEP}%an${SEP}%at${REC}`, '-n', '40'],
     { cwd }
   )
 

@@ -478,17 +478,59 @@ export async function applyUpdates(opts: DesktopUpdateApplyOptions = {}): Promis
 }
 
 const BACKEND_RETURN_POLL_MS = 1500
-const BACKEND_RETURN_MAX_ATTEMPTS = 40
+const BACKEND_RETURN_MAX_ATTEMPTS = 240
+const LEGACY_BACKEND_RETURN_MAX_ATTEMPTS = 40
 
-async function waitForBackendReturn(): Promise<boolean> {
-  for (let attempt = 0; attempt < BACKEND_RETURN_MAX_ATTEMPTS; attempt += 1) {
+async function waitForBackendOperation(
+  name: string,
+  operationId: string | undefined,
+  requiresCanonicalPublication: boolean
+): Promise<boolean> {
+  const maxAttempts = operationId ? BACKEND_RETURN_MAX_ATTEMPTS : LEGACY_BACKEND_RETURN_MAX_ATTEMPTS
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     await new Promise(resolve => globalThis.setTimeout(resolve, BACKEND_RETURN_POLL_MS))
 
     try {
-      await checkHermesUpdate()
+      const status = await getActionStatus(name, 200, operationId)
+      ingestBackendActionStatus(status)
 
-      return true
+      if (status.running) {
+        continue
+      }
+
+      if (status.exit_code !== 0) {
+        return false
+      }
+
+      if (!requiresCanonicalPublication) {
+        return true
+      }
+
+      if (!operationId) {
+        return false
+      }
+
+      try {
+        const publication = await checkHermesUpdate(true)
+        if (
+          publication.protected_fleet_role === 'authority' &&
+          publication.canonical_synced === true &&
+          !publication.update_available
+        ) {
+          return true
+        }
+      } catch {
+        // The action is terminal but the restarted backend or canonical remote
+        // may not be observable yet. Retry without weakening the success gate.
+      }
     } catch {
+      $backendUpdateApply.set({
+        ...$backendUpdateApply.get(),
+        applying: true,
+        stage: 'restart',
+        message: translateNow('updates.applyStatus.restarting')
+      })
       continue
     }
   }
@@ -557,6 +599,9 @@ export async function applyBackendUpdate(): Promise<DesktopUpdateApplyResult> {
       return { ok: false, error: 'manual', manual: true, message, command }
     }
 
+    const requiresCanonicalPublication =
+      (started as { protected_fleet_role?: string }).protected_fleet_role === 'authority'
+
     $backendUpdateApply.set({
       ...IDLE,
       applying: true,
@@ -564,53 +609,9 @@ export async function applyBackendUpdate(): Promise<DesktopUpdateApplyResult> {
       message: translateNow('updates.applyStatus.pulling')
     })
 
-    let last: Awaited<ReturnType<typeof getActionStatus>> | null = null
-
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-      await new Promise(resolve => globalThis.setTimeout(resolve, 1500))
-
-      try {
-        last = await getActionStatus(started.name, 200)
-        ingestBackendActionStatus(last)
-      } catch {
-        // The dashboard restarts mid-update, dropping this connection — expected, not a failure.
-        $backendUpdateApply.set({
-          ...$backendUpdateApply.get(),
-          applying: true,
-          stage: 'restart',
-          message: translateNow('updates.applyStatus.restarting')
-        })
-
-        return finishBackendApply(await waitForBackendReturn())
-      }
-
-      if (last && !last.running) {
-        break
-      }
-    }
-
-    const ok = !!last && (last.exit_code ?? 1) === 0
-
-    if (ok) {
-      $backendUpdateApply.set({
-        ...$backendUpdateApply.get(),
-        applying: true,
-        stage: 'restart',
-        message: translateNow('updates.applyStatus.restarting')
-      })
-
-      return finishBackendApply(await waitForBackendReturn())
-    }
-
-    $backendUpdateApply.set({
-      ...$backendUpdateApply.get(),
-      applying: false,
-      stage: 'error',
-      error: 'apply-failed',
-      message: translateNow('updates.applyStatus.failed')
-    })
-
-    return { ok: false, error: 'apply-failed', message: 'Backend update failed.' }
+    return finishBackendApply(
+      await waitForBackendOperation(started.name, started.operation_id, requiresCanonicalPublication)
+    )
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     $backendUpdateApply.set({

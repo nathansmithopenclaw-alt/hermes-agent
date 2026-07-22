@@ -189,7 +189,6 @@ describe('checkBackendUpdates', () => {
     vi.useRealTimers()
   })
 
-
   it('maps the backend /update/check onto the backend status, including commits', async () => {
     setRemote(true)
     checkHermesUpdateSpy.mockResolvedValue({
@@ -430,7 +429,7 @@ describe('applyBackendUpdate recovery', () => {
     vi.useRealTimers()
   })
 
-  it('waits for the backend to return after the restart drops the connection, then clears the overlay', async () => {
+  it('fails closed when a legacy backend loses its action record across restart', async () => {
     updateHermesSpy.mockResolvedValue({ ok: true, name: 'update', pid: 1 })
     getActionStatusSpy.mockRejectedValue(new Error('ECONNREFUSED'))
     checkHermesUpdateSpy.mockResolvedValue({
@@ -440,16 +439,108 @@ describe('applyBackendUpdate recovery', () => {
       update_available: false,
       can_apply: true,
       update_command: 'hermes update',
-      message: null
+      message: null,
+      protected_fleet_role: 'authority',
+      canonical_synced: true
     })
+
+    const promise = applyBackendUpdate()
+    await vi.advanceTimersByTimeAsync(70000)
+    const result = await promise
+
+    expect(result.ok).toBe(false)
+    expect($backendUpdateApply.get().stage).toBe('error')
+    expect($backendUpdateApply.get().applying).toBe(false)
+    expect(checkHermesUpdateSpy).not.toHaveBeenCalled()
+  })
+
+  it('waits for an authority to publish canonical before reporting backend success', async () => {
+    updateHermesSpy.mockResolvedValue({
+      ok: true,
+      name: 'update',
+      pid: 1,
+      operation_id: 'operation-123',
+      protected_fleet_role: 'authority'
+    })
+    getActionStatusSpy.mockResolvedValue({
+      exit_code: 0,
+      lines: ['Canonical publication complete.'],
+      name: 'update',
+      operation_id: 'operation-123',
+      pid: 1,
+      running: false,
+      state: 'succeeded'
+    })
+    checkHermesUpdateSpy
+      .mockResolvedValueOnce({
+        install_method: 'git',
+        current_version: '0.17.0',
+        behind: 0,
+        update_available: true,
+        can_apply: true,
+        update_command: 'hermes update',
+        message: null,
+        protected_fleet_role: 'authority',
+        canonical_synced: true
+      })
+      .mockResolvedValueOnce({
+        install_method: 'git',
+        current_version: '0.17.0',
+        behind: 0,
+        update_available: false,
+        can_apply: true,
+        update_command: 'hermes update',
+        message: null,
+        protected_fleet_role: 'authority',
+        canonical_synced: true
+      })
 
     const promise = applyBackendUpdate()
     await vi.advanceTimersByTimeAsync(5000)
     const result = await promise
 
     expect(result.ok).toBe(true)
-    expect($backendUpdateApply.get().stage).toBe('idle')
-    expect($backendUpdateApply.get().applying).toBe(false)
+    expect(checkHermesUpdateSpy).toHaveBeenCalledTimes(2)
+    expect(checkHermesUpdateSpy).toHaveBeenCalledWith(true)
+    expect(getActionStatusSpy).toHaveBeenCalledWith('update', 200, 'operation-123')
+  })
+
+  it('does not report a rolled-back authority update as success', async () => {
+    updateHermesSpy.mockResolvedValue({
+      ok: true,
+      name: 'update',
+      pid: 1,
+      operation_id: 'operation-rollback',
+      protected_fleet_role: 'authority'
+    })
+    getActionStatusSpy.mockResolvedValue({
+      exit_code: 17,
+      lines: ['Health verification failed.', 'Protected source snapshot restored.'],
+      name: 'update',
+      operation_id: 'operation-rollback',
+      pid: 1,
+      running: false,
+      state: 'failed'
+    })
+    checkHermesUpdateSpy.mockResolvedValue({
+      install_method: 'git',
+      current_version: '0.17.0',
+      behind: 0,
+      update_available: false,
+      can_apply: true,
+      update_command: 'hermes update',
+      message: null,
+      protected_fleet_role: 'authority',
+      canonical_synced: true
+    })
+
+    const promise = applyBackendUpdate()
+    await vi.advanceTimersByTimeAsync(2000)
+    const result = await promise
+
+    expect(result.ok).toBe(false)
+    expect($backendUpdateApply.get().stage).toBe('error')
+    expect(checkHermesUpdateSpy).not.toHaveBeenCalled()
   })
 
   it('surfaces backend update action log lines while the action is running', async () => {
@@ -462,16 +553,13 @@ describe('applyBackendUpdate recovery', () => {
         pid: 1,
         running: true
       })
-      .mockRejectedValueOnce(new Error('ECONNREFUSED'))
-    checkHermesUpdateSpy.mockResolvedValue({
-      install_method: 'git',
-      current_version: '0.16.0',
-      behind: 0,
-      update_available: false,
-      can_apply: true,
-      update_command: 'hermes update',
-      message: null
-    })
+      .mockResolvedValueOnce({
+        exit_code: 0,
+        lines: ['Update complete.'],
+        name: 'update',
+        pid: 1,
+        running: false
+      })
 
     const promise = applyBackendUpdate()
     await vi.advanceTimersByTimeAsync(1500)
@@ -482,7 +570,7 @@ describe('applyBackendUpdate recovery', () => {
       'Installing dependencies...'
     ])
 
-    await vi.advanceTimersByTimeAsync(5000)
+    await vi.advanceTimersByTimeAsync(2000)
     await promise
   })
 

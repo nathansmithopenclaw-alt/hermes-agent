@@ -1364,10 +1364,14 @@ export function checkHermesUpdate(force = false): Promise<BackendUpdateCheckResp
   })
 }
 
-export function getActionStatus(name: string, lines = 200): Promise<ActionStatusResponse> {
+export function getActionStatus(name: string, lines = 200, operationId?: string): Promise<ActionStatusResponse> {
+  const params = new URLSearchParams({ lines: String(Math.max(1, lines)) })
+  if (operationId) {
+    params.set('operation_id', operationId)
+  }
   return window.hermesDesktop.api<ActionStatusResponse>({
     ...profileScoped(),
-    path: `/api/actions/${encodeURIComponent(name)}/status?lines=${Math.max(1, lines)}`
+    path: `/api/actions/${encodeURIComponent(name)}/status?${params.toString()}`
   })
 }
 

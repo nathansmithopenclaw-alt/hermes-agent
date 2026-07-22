@@ -53,6 +53,7 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from utils import atomic_json_write
 from hermes_cli import __version__, __release_date__
 from hermes_cli.config import (
     cfg_get,
@@ -3614,6 +3615,8 @@ async def run_debug_share_endpoint(body: DebugShareRequest | None = None):
 # ---------------------------------------------------------------------------
 
 _ACTION_LOG_DIR: Path = get_hermes_home() / "logs"
+_ACTION_STATUS_DIR: Path = get_hermes_home() / "actions"
+_DURABLE_OPERATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _ACTION_LOG_TAIL_MAX_BYTES = 256 * 1024
 _ACTION_LOG_TAIL_INITIAL_CHUNK_BYTES = 8 * 1024
 _ACTION_LOG_TAIL_MAX_CHUNK_BYTES = 64 * 1024
@@ -3678,7 +3681,18 @@ def _dashboard_spawn_executable() -> str:
     return exe
 
 
-def _spawn_hermes_action(subcommand: List[str], name: str) -> subprocess.Popen:
+def _durable_action_status_path(name: str, operation_id: str) -> Path:
+    if name != "hermes-update" or not _DURABLE_OPERATION_ID_RE.fullmatch(operation_id):
+        raise ValueError("invalid durable action operation ID")
+    return _ACTION_STATUS_DIR / f"{name}-{operation_id}.json"
+
+
+def _spawn_hermes_action(
+    subcommand: List[str],
+    name: str,
+    *,
+    durable_operation_id: Optional[str] = None,
+) -> subprocess.Popen:
     """Spawn ``hermes <subcommand>`` detached and record the Popen handle.
 
     Uses the running interpreter's ``hermes_cli.main`` module so the action
@@ -3692,7 +3706,38 @@ def _spawn_hermes_action(subcommand: List[str], name: str) -> subprocess.Popen:
         f"\n=== {name} started {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n".encode()
     )
 
-    cmd = [_dashboard_spawn_executable(), "-m", "hermes_cli.main", *subcommand]
+    executable = _dashboard_spawn_executable()
+    action_cmd = [executable, "-m", "hermes_cli.main", *subcommand]
+    status_path: Optional[Path] = None
+    if durable_operation_id is not None:
+        status_path = _durable_action_status_path(name, durable_operation_id)
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json_write(
+            status_path,
+            {
+                "operation_id": durable_operation_id,
+                "state": "pending",
+                "exit_code": None,
+                "pid": None,
+                "started_at": time.time(),
+                "completed_at": None,
+            },
+            indent=None,
+            separators=(",", ":"),
+        )
+        cmd = [
+            executable,
+            "-m",
+            "hermes_cli.durable_action",
+            "--operation-id",
+            durable_operation_id,
+            "--status-path",
+            str(status_path),
+            "--",
+            *action_cmd,
+        ]
+    else:
+        cmd = action_cmd
 
     # The dashboard runs *inside* the gateway process, so os.environ carries
     # _HERMES_GATEWAY=1. Inheriting it makes a spawned `hermes gateway restart`
@@ -3714,7 +3759,26 @@ def _spawn_hermes_action(subcommand: List[str], name: str) -> subprocess.Popen:
     else:
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except Exception as exc:
+        if status_path is not None:
+            atomic_json_write(
+                status_path,
+                {
+                    "operation_id": durable_operation_id,
+                    "state": "failed",
+                    "exit_code": 127,
+                    "pid": None,
+                    "started_at": time.time(),
+                    "completed_at": time.time(),
+                    "error": str(exc)[:1000],
+                },
+                indent=None,
+                separators=(",", ":"),
+            )
+        log_file.close()
+        raise
     # The child inherits its own duplicated fd for stdout/stderr, so the
     # parent's handle can be released immediately — otherwise we leak one
     # fd per spawned action.
@@ -4001,16 +4065,95 @@ async def update_hermes():
             "update_command": recommended_update_command_for_method(install_method),
         }
 
+    fleet_role = _protected_fleet_publication_status().get("protected_fleet_role")
+    operation_id = secrets.token_hex(16)
     try:
-        proc = _spawn_hermes_action(["update"], "hermes-update")
+        proc = _spawn_hermes_action(
+            ["update"],
+            "hermes-update",
+            durable_operation_id=operation_id,
+        )
     except Exception as exc:
         _log.exception("Failed to spawn hermes update")
         raise HTTPException(status_code=500, detail=f"Failed to start update: {exc}")
-    return {
+    response = {
         "ok": True,
         "pid": proc.pid,
         "name": "hermes-update",
+        "operation_id": operation_id,
     }
+    if fleet_role:
+        response["protected_fleet_role"] = fleet_role
+    return response
+
+
+def _protected_fleet_publication_status() -> Dict[str, Any]:
+    """Report whether this checkout equals its configured canonical fleet ref.
+
+    The Desktop uses this after an authority restart. A reachable gateway is
+    not sufficient evidence of update success: protected verification and the
+    lease-safe canonical push happen after restart. Any config, Git, or network
+    failure therefore reports ``canonical_synced=False`` and keeps the client
+    waiting instead of announcing a premature success.
+    """
+    try:
+        from hermes_cli.update_protection import parse_protected_fleet_policy
+
+        config = load_config()
+        raw = (config.get("updates") or {}).get("protected_fleet")
+        policy = parse_protected_fleet_policy(raw, protected_branch=None)
+    except Exception:
+        _log.exception("Unable to resolve protected fleet publication status")
+        return {}
+
+    if policy.role == "standalone":
+        return {}
+
+    payload: Dict[str, Any] = {
+        "protected_fleet_role": policy.role,
+        "canonical_synced": False,
+        "canonical_sha": None,
+        "current_sha": None,
+    }
+
+    try:
+        current = subprocess.run(
+            ["git", "-C", str(PROJECT_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        canonical = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(PROJECT_ROOT),
+                "ls-remote",
+                "--heads",
+                str(policy.remote),
+                f"refs/heads/{policy.branch}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        current_sha = current.stdout.strip() if current.returncode == 0 else ""
+        canonical_sha = (
+            canonical.stdout.strip().split(None, 1)[0]
+            if canonical.returncode == 0 and canonical.stdout.strip()
+            else ""
+        )
+        payload.update(
+            {
+                "canonical_synced": bool(current_sha and current_sha == canonical_sha),
+                "canonical_sha": canonical_sha or None,
+                "current_sha": current_sha or None,
+            }
+        )
+    except Exception:
+        _log.exception("Unable to compare protected fleet publication status")
+
+    return payload
 
 
 def _recent_upstream_commits(n: int = 20) -> List[Dict[str, Any]]:
@@ -4113,6 +4256,8 @@ async def check_hermes_update(force: bool = False):
         "update_command": update_command,
         "message": None,
     }
+    if install_method in ("git", "pip"):
+        payload.update(await asyncio.to_thread(_protected_fleet_publication_status))
 
     if install_method == "docker":
         payload["message"] = format_docker_update_message()
@@ -4391,8 +4536,44 @@ async def speak_text(payload: TTSSpeakRequest):
     }
 
 
+def _read_durable_action_status(name: str, operation_id: str) -> Dict[str, Any]:
+    try:
+        status_path = _durable_action_status_path(name, operation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not status_path.exists():
+        raise HTTPException(status_code=404, detail="Durable action status not found")
+    try:
+        if status_path.stat().st_size > 64 * 1024:
+            raise ValueError("durable action status is too large")
+        payload = json.loads(status_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("durable action status must be an object")
+        if payload.get("operation_id") != operation_id:
+            raise ValueError("durable action operation ID mismatch")
+        state = payload.get("state")
+        exit_code = payload.get("exit_code")
+        if state not in {"pending", "running", "succeeded", "failed"}:
+            raise ValueError("invalid durable action state")
+        if state in {"pending", "running"} and exit_code is not None:
+            raise ValueError("running durable action has an exit code")
+        if state == "succeeded" and exit_code != 0:
+            raise ValueError("succeeded durable action must have exit code 0")
+        if state == "failed" and (not isinstance(exit_code, int) or exit_code == 0):
+            raise ValueError("failed durable action must have a nonzero exit code")
+        return payload
+    except HTTPException:
+        raise
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail=f"Invalid durable action status: {exc}") from exc
+
+
 @app.get("/api/actions/{name}/status")
-async def get_action_status(name: str, lines: int = 200):
+async def get_action_status(
+    name: str,
+    lines: int = 200,
+    operation_id: Optional[str] = None,
+):
     """Tail an action log and report whether the process is still running."""
     log_file_name = _ACTION_LOG_FILES.get(name)
     if log_file_name is None:
@@ -4400,6 +4581,20 @@ async def get_action_status(name: str, lines: int = 200):
 
     log_path = _ACTION_LOG_DIR / log_file_name
     tail = _tail_lines(log_path, min(max(lines, 1), 2000))
+
+    if operation_id is not None:
+        durable = _read_durable_action_status(name, operation_id)
+        state = durable["state"]
+        return {
+            "name": name,
+            "operation_id": operation_id,
+            "state": state,
+            "running": state in {"pending", "running"},
+            "exit_code": durable.get("exit_code"),
+            "pid": durable.get("pid"),
+            "lines": tail,
+            "error": durable.get("error"),
+        }
 
     proc = _ACTION_PROCS.get(name)
     if proc is None:

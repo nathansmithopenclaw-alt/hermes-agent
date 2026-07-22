@@ -2374,11 +2374,12 @@ class TestWebServerEndpoints:
 
         calls = []
 
-        def fake_spawn(subcommand, name):
-            calls.append((subcommand, name))
+        def fake_spawn(subcommand, name, *, durable_operation_id=None):
+            calls.append((subcommand, name, durable_operation_id))
             return Proc()
 
         monkeypatch.setattr(web_server, "detect_install_method", lambda _root: "git")
+        monkeypatch.setattr(web_server.secrets, "token_hex", lambda _bytes: "d" * 32)
         monkeypatch.setattr(web_server, "_spawn_hermes_action", fake_spawn)
         web_server._ACTION_PROCS.pop("hermes-update", None)
         web_server._ACTION_RESULTS.pop("hermes-update", None)
@@ -2386,8 +2387,105 @@ class TestWebServerEndpoints:
         resp = self.client.post("/api/hermes/update")
 
         assert resp.status_code == 200
-        assert resp.json() == {"ok": True, "pid": 12345, "name": "hermes-update"}
-        assert calls == [(["update"], "hermes-update")]
+        assert resp.json() == {
+            "ok": True,
+            "pid": 12345,
+            "name": "hermes-update",
+            "operation_id": "d" * 32,
+        }
+        assert calls == [(["update"], "hermes-update", "d" * 32)]
+
+    def test_update_hermes_marks_authority_completion_contract(self, monkeypatch):
+        import hermes_cli.web_server as web_server
+
+        class Proc:
+            pid = 12345
+
+        monkeypatch.setattr(web_server, "detect_install_method", lambda _root: "git")
+        monkeypatch.setattr(web_server, "_spawn_hermes_action", lambda *_args, **_kwargs: Proc())
+        monkeypatch.setattr(
+            web_server,
+            "_protected_fleet_publication_status",
+            lambda: {"protected_fleet_role": "authority", "canonical_synced": False},
+        )
+
+        resp = self.client.post("/api/hermes/update")
+
+        assert resp.status_code == 200
+        assert resp.json()["protected_fleet_role"] == "authority"
+        assert len(resp.json()["operation_id"]) == 32
+
+    def test_spawn_hermes_action_wraps_durable_update(self, tmp_path, monkeypatch):
+        import json
+        import hermes_cli.web_server as web_server
+
+        operation_id = "f" * 32
+        spawned = {}
+
+        class Proc:
+            pid = 8080
+
+        def fake_popen(command, **kwargs):
+            spawned["command"] = command
+            spawned["kwargs"] = kwargs
+            return Proc()
+
+        monkeypatch.setattr(web_server, "_ACTION_LOG_DIR", tmp_path / "logs")
+        monkeypatch.setattr(web_server, "_ACTION_STATUS_DIR", tmp_path / "actions")
+        monkeypatch.setattr(web_server, "_dashboard_spawn_executable", lambda: "/python")
+        monkeypatch.setattr(web_server.subprocess, "Popen", fake_popen)
+
+        proc = web_server._spawn_hermes_action(
+            ["update"],
+            "hermes-update",
+            durable_operation_id=operation_id,
+        )
+
+        status_path = tmp_path / "actions" / f"hermes-update-{operation_id}.json"
+        assert proc.pid == 8080
+        assert spawned["command"] == [
+            "/python",
+            "-m",
+            "hermes_cli.durable_action",
+            "--operation-id",
+            operation_id,
+            "--status-path",
+            str(status_path),
+            "--",
+            "/python",
+            "-m",
+            "hermes_cli.main",
+            "update",
+        ]
+        pending = json.loads(status_path.read_text(encoding="utf-8"))
+        assert pending["operation_id"] == operation_id
+        assert pending["state"] == "pending"
+        assert pending["exit_code"] is None
+
+    def test_update_check_exposes_authority_canonical_publication(self, monkeypatch):
+        import hermes_cli.banner as banner
+        import hermes_cli.web_server as web_server
+
+        monkeypatch.setattr(web_server, "_dashboard_local_update_managed_externally", lambda: False)
+        monkeypatch.setattr(web_server, "detect_install_method", lambda _root: "git")
+        monkeypatch.setattr(banner, "check_for_updates", lambda: 0)
+        monkeypatch.setattr(
+            web_server,
+            "_protected_fleet_publication_status",
+            lambda: {
+                "protected_fleet_role": "authority",
+                "canonical_synced": True,
+                "canonical_sha": "a" * 40,
+                "current_sha": "a" * 40,
+            },
+        )
+
+        resp = self.client.get("/api/hermes/update/check?force=true")
+
+        assert resp.status_code == 200
+        assert resp.json()["protected_fleet_role"] == "authority"
+        assert resp.json()["canonical_synced"] is True
+        assert resp.json()["canonical_sha"] == "a" * 40
 
     def test_action_status_reaps_completed_process(self, monkeypatch):
         import hermes_cli.web_server as web_server
@@ -2422,6 +2520,47 @@ class TestWebServerEndpoints:
             "exit_code": 0,
             "pid": 42424,
         }
+
+    def test_action_status_reads_durable_operation_after_restart(self, tmp_path, monkeypatch):
+        import json
+        import hermes_cli.web_server as web_server
+
+        operation_id = "e" * 32
+        monkeypatch.setattr(web_server, "_ACTION_STATUS_DIR", tmp_path)
+        status_path = tmp_path / f"hermes-update-{operation_id}.json"
+        status_path.write_text(
+            json.dumps(
+                {
+                    "operation_id": operation_id,
+                    "state": "failed",
+                    "exit_code": 17,
+                    "pid": 555,
+                    "started_at": 1.0,
+                    "completed_at": 2.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        web_server._ACTION_PROCS.pop("hermes-update", None)
+        web_server._ACTION_RESULTS.pop("hermes-update", None)
+
+        resp = self.client.get(
+            f"/api/actions/hermes-update/status?operation_id={operation_id}"
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["operation_id"] == operation_id
+        assert data["state"] == "failed"
+        assert data["running"] is False
+        assert data["exit_code"] == 17
+        assert data["pid"] == 555
+
+    def test_action_status_rejects_unsafe_operation_id(self):
+        resp = self.client.get(
+            "/api/actions/hermes-update/status?operation_id=../../config.yaml"
+        )
+        assert resp.status_code == 400
 
     def test_action_status_ignores_wait_failure(self, monkeypatch):
         import hermes_cli.web_server as web_server
