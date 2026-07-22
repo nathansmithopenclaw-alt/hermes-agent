@@ -281,7 +281,11 @@ def test_new_continue_writes_pending_marker_before_reset(tmp_path):
         seen["marker_before_reset"] = marker.exists()
         return original_new_session(*args, **kwargs)
 
-    with patch.object(cli_mod, "CLI_CONFIG", {"continuity": {"enabled": True}}), \
+    with patch.object(
+        cli_mod,
+        "CLI_CONFIG",
+        {"agent": {}, "continuity": {"enabled": True}},
+    ), \
          patch("hermes_cli.continuity.get_hermes_home", return_value=tmp_path), \
          patch.object(cli_mod, "_cprint"), \
          patch.object(
@@ -331,7 +335,11 @@ def test_new_continue_uses_rolling_state_with_sparse_history_and_consumes_marker
         seen["marker_before_reset"] = marker.exists()
         return original_new_session(*args, **kwargs)
 
-    with patch.object(cli_mod, "CLI_CONFIG", {"continuity": {"enabled": True}}), \
+    with patch.object(
+        cli_mod,
+        "CLI_CONFIG",
+        {"agent": {}, "continuity": {"enabled": True}},
+    ), \
          patch("hermes_cli.continuity.get_hermes_home", return_value=tmp_path), \
          patch.object(cli_mod, "_cprint"), \
          patch.object(
