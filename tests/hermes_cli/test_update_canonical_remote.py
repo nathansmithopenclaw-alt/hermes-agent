@@ -159,6 +159,66 @@ def test_consumer_rejects_divergent_local_history(tmp_path, monkeypatch):
         )
 
 
+def test_consumer_rejects_noop_and_requires_backend_first(tmp_path, monkeypatch):
+    _, _, consumer, protected_sha = _seed_canonical_fleet(tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "consumer-home"))
+    manifest = LocalPatchManifest(
+        protected_branch="smith-crafts/live",
+        upstream_branch="canonical/main",
+        required_commits=(protected_sha[:12],),
+    )
+
+    with pytest.raises(UpdateProtectionError, match="connected backend first"):
+        run_canonical_consumer_update(
+            manifest,
+            consumer,
+            remote="canonical",
+            canonical_branch="smith-crafts/live",
+        )
+
+
+def test_consumer_pins_verified_sha_if_remote_tracking_ref_moves(tmp_path, monkeypatch):
+    _, authority, consumer, protected_sha = _seed_canonical_fleet(tmp_path)
+    verified_sha = _commit(authority, "verified.py", "VERIFIED = True\n", "verified update")
+    _git(authority, "push", "canonical", "smith-crafts/live")
+    unverified_sha = _commit(authority, "unverified.py", "UNVERIFIED = True\n", "unverified update")
+    _git(authority, "push", "canonical", f"{unverified_sha}:refs/heads/unverified")
+    _git(consumer, "fetch", "canonical", "unverified")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "consumer-home"))
+    manifest = LocalPatchManifest(
+        protected_branch="smith-crafts/live",
+        upstream_branch="canonical/main",
+        required_commits=(protected_sha[:12], verified_sha[:12]),
+        required_files=("local.py", "verified.py"),
+    )
+    original_run_git = update_protection._run_git
+    moved = False
+
+    def racing_run_git(git_cmd, cwd, args, **kwargs):
+        nonlocal moved
+        result = original_run_git(git_cmd, cwd, args, **kwargs)
+        if not moved and args[:2] == ["worktree", "add"]:
+            _git(
+                consumer,
+                "update-ref",
+                "refs/remotes/canonical/smith-crafts/live",
+                unverified_sha,
+            )
+            moved = True
+        return result
+
+    monkeypatch.setattr(update_protection, "_run_git", racing_run_git)
+    run_canonical_consumer_update(
+        manifest,
+        consumer,
+        remote="canonical",
+        canonical_branch="smith-crafts/live",
+    )
+
+    assert moved is True
+    assert _git(consumer, "rev-parse", "HEAD").stdout.strip() == verified_sha
+
+
 def test_authority_preflight_and_lease_protected_publish(tmp_path):
     canonical, authority, _, protected_sha = _seed_canonical_fleet(tmp_path)
     manifest = LocalPatchManifest(
@@ -179,6 +239,7 @@ def test_authority_preflight_and_lease_protected_publish(tmp_path):
         remote="canonical",
         canonical_branch="smith-crafts/live",
         expected_remote_sha=expected,
+        candidate_sha=next_sha,
     )
 
     assert published == next_sha
@@ -199,7 +260,7 @@ def test_authority_publish_rejects_stale_lease(tmp_path):
         remote="canonical",
         canonical_branch="smith-crafts/live",
     )
-    _commit(authority, "local-next.py", "LOCAL = True\n", "local next")
+    candidate_sha = _commit(authority, "local-next.py", "LOCAL = True\n", "local next")
 
     racer = tmp_path / "racer"
     _git(tmp_path, "clone", str(canonical), str(racer))
@@ -214,10 +275,77 @@ def test_authority_publish_rejects_stale_lease(tmp_path):
             remote="canonical",
             canonical_branch="smith-crafts/live",
             expected_remote_sha=expected,
+            candidate_sha=candidate_sha,
         )
 
     remote_sha = _git(tmp_path, "--git-dir", str(canonical), "rev-parse", "smith-crafts/live").stdout.strip()
     assert remote_sha == raced_sha
+
+
+def test_authority_publish_rejects_branch_move_after_candidate_capture(tmp_path):
+    canonical, authority, _, protected_sha = _seed_canonical_fleet(tmp_path)
+    manifest = LocalPatchManifest(
+        protected_branch="smith-crafts/live",
+        upstream_branch="main",
+        required_commits=(protected_sha[:12],),
+    )
+    expected = prepare_canonical_authority(
+        manifest,
+        authority,
+        remote="canonical",
+        canonical_branch="smith-crafts/live",
+    )
+    candidate_sha = _commit(authority, "candidate.py", "SAFE = True\n", "candidate")
+    _commit(authority, "moved.py", "MOVED = True\n", "branch moved")
+
+    with pytest.raises(UpdateProtectionError, match="moved after verification"):
+        publish_canonical_authority(
+            authority,
+            remote="canonical",
+            canonical_branch="smith-crafts/live",
+            expected_remote_sha=expected,
+            candidate_sha=candidate_sha,
+        )
+
+    remote_sha = _git(tmp_path, "--git-dir", str(canonical), "rev-parse", "smith-crafts/live").stdout.strip()
+    assert remote_sha == protected_sha
+
+
+def test_authority_publish_reconciles_lost_success_response(tmp_path, monkeypatch):
+    canonical, authority, _, protected_sha = _seed_canonical_fleet(tmp_path)
+    manifest = LocalPatchManifest(
+        protected_branch="smith-crafts/live",
+        upstream_branch="main",
+        required_commits=(protected_sha[:12],),
+    )
+    expected = prepare_canonical_authority(
+        manifest,
+        authority,
+        remote="canonical",
+        canonical_branch="smith-crafts/live",
+    )
+    candidate_sha = _commit(authority, "candidate.py", "SAFE = True\n", "candidate")
+    original_run_git = update_protection._run_git
+
+    def lost_response(git_cmd, cwd, args, **kwargs):
+        if args and args[0] == "push":
+            accepted = original_run_git(git_cmd, cwd, args, **kwargs)
+            assert accepted.returncode == 0
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="connection lost")
+        return original_run_git(git_cmd, cwd, args, **kwargs)
+
+    monkeypatch.setattr(update_protection, "_run_git", lost_response)
+    published = publish_canonical_authority(
+        authority,
+        remote="canonical",
+        canonical_branch="smith-crafts/live",
+        expected_remote_sha=expected,
+        candidate_sha=candidate_sha,
+    )
+
+    assert published == candidate_sha
+    remote_sha = _git(tmp_path, "--git-dir", str(canonical), "rev-parse", "smith-crafts/live").stdout.strip()
+    assert remote_sha == candidate_sha
 
 
 def test_cmd_update_consumer_dry_run_uses_canonical_fast_forward(
@@ -317,7 +445,8 @@ def test_cmd_update_authority_dry_run_includes_canonical_publish(
                     "role": "authority",
                     "remote": "fork",
                     "branch": "smith-crafts/live",
-                }
+                },
+                "health_urls": ["http://127.0.0.1:9119/api/status"],
             }
         },
     )
@@ -348,6 +477,44 @@ def test_cmd_update_authority_dry_run_includes_canonical_publish(
     assert "git fetch fork smith-crafts/live" in output
     assert "verify manifest coverage for non-merge local commits" in output
     assert "git push --force-with-lease fork smith-crafts/live" in output
+
+
+def test_authority_role_requires_health_url(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "update-protection.yaml").write_text(
+        "protected_branch: smith-crafts/live\n"
+        "upstream_branch: origin/main\n"
+        "strategy: merge\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(
+        hermes_config,
+        "load_config",
+        lambda: {
+            "updates": {
+                "protected_fleet": {
+                    "role": "authority",
+                    "remote": "fork",
+                    "branch": "smith-crafts/live",
+                },
+                "health_urls": [],
+            }
+        },
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        hermes_main._resolve_protected_update_policy(
+            SimpleNamespace(
+                preserve_local=False,
+                harvest=False,
+                force_destructive_update=False,
+            )
+        )
+
+    assert exc_info.value.code == 1
+    assert "requires at least one updates.health_urls" in capsys.readouterr().out
 
 
 def test_configured_fleet_role_without_manifest_fails_closed(

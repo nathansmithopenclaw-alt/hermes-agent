@@ -131,6 +131,24 @@ def test_load_manifest_rejects_empty_scalar_check(tmp_path):
         load_manifest(manifest_path)
 
 
+@pytest.mark.parametrize(
+    "body, field",
+    [
+        ("protected_branch: --help\n", "protected_branch"),
+        ("upstream_branch: bad..ref\n", "upstream_branch"),
+        ("upstream_branch: origin/--upload-pack=evil\n", "upstream_branch"),
+        ("required_commits: [abc123]\n", "required_commits"),
+        ("required_commits: [not-a-commit]\n", "required_commits"),
+    ],
+)
+def test_load_manifest_rejects_unsafe_refs_and_commit_prefixes(tmp_path, body, field):
+    manifest_path = tmp_path / "update-protection.yaml"
+    manifest_path.write_text(body, encoding="utf-8")
+
+    with pytest.raises(UpdateProtectionError, match=field):
+        load_manifest(manifest_path)
+
+
 def test_run_manifest_checks_files_imports_and_commands(tmp_path, monkeypatch):
     (tmp_path / "present.py").write_text("VALUE = 1\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -309,7 +327,7 @@ protected_branch: old
 upstream_branch: origin/main
 strategy: merge
 required_commits:
-  - oldsha
+  - deadbeef
 required_files:
   - old.py
 required_imports:
@@ -810,5 +828,5 @@ def test_cmd_update_harvest_commits_derives_then_runs_protected_update(
     assert "dashboard-restart" in post_update_calls
     assert "fork-sync" not in post_update_calls
     assert protected_calls[0]["isolation"] == "worktree"
-    assert ["git", "fetch", "origin", "main"] in calls
+    assert ["git", "fetch", "origin", "--", "main"] in calls
     assert ["git", "fetch", "origin", "smith-crafts/live"] not in calls

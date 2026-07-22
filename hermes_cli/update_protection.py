@@ -41,6 +41,24 @@ class ProtectedFleetPolicy:
 
 _SAFE_REMOTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _INVALID_BRANCH_PARTS = ("..", "@{", "\\", " ", "~", "^", ":", "?", "*", "[")
+_COMMIT_PREFIX = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _validate_git_ref(value: str, field_name: str) -> str:
+    """Validate a branch/ref used as a positional Git argv value."""
+    value = value.strip()
+    components = value.split("/")
+    if (
+        not value
+        or value.startswith(("-", "/"))
+        or value.endswith(("/", ".", ".lock"))
+        or "//" in value
+        or any(part in value for part in _INVALID_BRANCH_PARTS)
+        or any(not component or component.startswith((".", "-")) for component in components)
+        or any(component.endswith((".", ".lock")) for component in components)
+    ):
+        raise UpdateProtectionError(f"{field_name} is not a safe Git ref")
+    return value
 
 
 def parse_protected_fleet_policy(
@@ -67,15 +85,10 @@ def parse_protected_fleet_policy(
         raise UpdateProtectionError(
             "updates.protected_fleet.remote must name a configured Git remote"
         )
-    branch = str(raw.get("branch") or protected_branch or "").strip()
-    if (
-        not branch
-        or branch.startswith("-")
-        or branch.startswith("/")
-        or branch.endswith(("/", ".", ".lock"))
-        or any(part in branch for part in _INVALID_BRANCH_PARTS)
-    ):
-        raise UpdateProtectionError("updates.protected_fleet.branch is not a safe Git branch")
+    branch = _validate_git_ref(
+        str(raw.get("branch") or protected_branch or ""),
+        "updates.protected_fleet.branch",
+    )
     return ProtectedFleetPolicy(role=role, remote=remote, branch=branch)
 
 
@@ -230,12 +243,25 @@ def load_manifest(
     if strategy not in {"rebase", "merge"}:
         raise UpdateProtectionError("strategy must be 'rebase' or 'merge'")
 
+    protected_branch = _as_optional_str(raw.get("protected_branch"), "protected_branch")
+    if protected_branch is not None:
+        protected_branch = _validate_git_ref(protected_branch, "protected_branch")
+    upstream_branch = _validate_git_ref(
+        _as_str(raw.get("upstream_branch"), "upstream_branch", "origin/main"),
+        "upstream_branch",
+    )
+    required_commits = _as_tuple(raw.get("required_commits"), "required_commits")
+    if any(not _COMMIT_PREFIX.fullmatch(prefix) for prefix in required_commits):
+        raise UpdateProtectionError(
+            "required_commits entries must be hexadecimal commit prefixes of 7-40 characters"
+        )
+
     return LocalPatchManifest(
         path=manifest_path,
-        protected_branch=_as_optional_str(raw.get("protected_branch"), "protected_branch"),
-        upstream_branch=_as_str(raw.get("upstream_branch"), "upstream_branch", "origin/main"),
+        protected_branch=protected_branch,
+        upstream_branch=upstream_branch,
         strategy=strategy,
-        required_commits=_as_tuple(raw.get("required_commits"), "required_commits"),
+        required_commits=required_commits,
         required_files=_as_tuple(raw.get("required_files"), "required_files"),
         required_imports=_as_tuple(raw.get("required_imports"), "required_imports"),
         required_commands=_as_tuple(raw.get("required_commands"), "required_commands"),
@@ -792,11 +818,28 @@ def assert_manifest_covers_local_commits(
     if commits.returncode != 0:
         detail = (commits.stderr or commits.stdout).strip()
         raise UpdateProtectionError(f"Unable to inspect protected commits: {detail}")
-    required = tuple(manifest.required_commits)
+    required: set[str] = set()
+    for prefix in manifest.required_commits:
+        if not _COMMIT_PREFIX.fullmatch(prefix):
+            raise UpdateProtectionError(
+                "required_commits entries must be hexadecimal commit prefixes of 7-40 characters"
+            )
+        resolved = _run_git(
+            git_cmd,
+            cwd,
+            ["rev-parse", "--verify", f"{prefix}^{{commit}}"],
+            check=False,
+        )
+        if resolved.returncode != 0:
+            detail = (resolved.stderr or resolved.stdout).strip()
+            raise UpdateProtectionError(
+                f"required_commits entry {prefix!r} does not resolve uniquely: {detail}"
+            )
+        required.add(resolved.stdout.strip())
     missing = [
         sha
         for sha in commits.stdout.splitlines()
-        if sha and not any(sha.startswith(prefix) for prefix in required)
+        if sha and sha not in required
     ]
     if missing:
         rendered = ", ".join(sha[:12] for sha in missing[:8])
@@ -876,6 +919,7 @@ def publish_canonical_authority(
     remote: str,
     canonical_branch: str,
     expected_remote_sha: str,
+    candidate_sha: str,
     git_cmd: Optional[list[str]] = None,
     local_branch: Optional[str] = None,
 ) -> str:
@@ -885,13 +929,25 @@ def publish_canonical_authority(
         protected_branch=local_branch or canonical_branch,
     )
     git_cmd = git_cmd or ["git"]
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", candidate_sha):
+        raise UpdateProtectionError("Canonical candidate SHA must be a full commit OID")
     source_branch = local_branch or canonical_branch
-    published_sha = _run_git(
+    current = _run_git(
         git_cmd,
         cwd,
         ["rev-parse", source_branch],
-        check=True,
-    ).stdout.strip()
+        check=False,
+    )
+    if current.returncode != 0:
+        detail = (current.stderr or current.stdout).strip()
+        raise UpdateProtectionError(
+            f"Unable to resolve verified protected branch {source_branch}: {detail}"
+        )
+    current_sha = current.stdout.strip()
+    if current_sha != candidate_sha:
+        raise UpdateProtectionError(
+            f"Protected branch {source_branch} moved after verification; refusing to publish"
+        )
     pushed = _run_git(
         git_cmd,
         cwd,
@@ -899,17 +955,33 @@ def publish_canonical_authority(
             "push",
             f"--force-with-lease=refs/heads/{policy.branch}:{expected_remote_sha}",
             policy.remote or "",
-            f"refs/heads/{source_branch}:refs/heads/{policy.branch}",
+            f"{candidate_sha}:refs/heads/{policy.branch}",
         ],
         check=False,
     )
     if pushed.returncode != 0:
-        detail = (pushed.stderr or pushed.stdout).strip()
-        raise UpdateProtectionError(
-            "Canonical protected publish failed its lease; the remote was not overwritten. "
-            f"{detail}"
+        observed = _run_git(
+            git_cmd,
+            cwd,
+            ["ls-remote", "--heads", policy.remote or "", f"refs/heads/{policy.branch}"],
+            check=False,
         )
-    return published_sha
+        observed_sha = ""
+        if observed.returncode == 0 and observed.stdout.strip():
+            observed_sha = observed.stdout.split()[0]
+        if observed_sha == candidate_sha:
+            return candidate_sha
+        detail = (pushed.stderr or pushed.stdout).strip()
+        if observed_sha == expected_remote_sha:
+            raise UpdateProtectionError(
+                "Canonical protected publish failed its lease; the remote remains unchanged. "
+                f"{detail}"
+            )
+        raise UpdateProtectionError(
+            "Canonical protected publish failed its lease and remote state changed unexpectedly; "
+            f"authority remains on verified candidate {candidate_sha[:12]}. {detail}"
+        )
+    return candidate_sha
 
 
 def planned_canonical_consumer_commands(
@@ -995,10 +1067,27 @@ def run_canonical_consumer_update(
     else:
         remote_ref = _canonical_remote_ref(policy.remote or "", policy.branch or "")
 
+    canonical_sha = _run_git(
+        git_cmd,
+        cwd,
+        ["rev-parse", "--verify", f"{remote_ref}^{{commit}}"],
+        check=True,
+    ).stdout.strip()
+    local_sha = _run_git(
+        git_cmd,
+        cwd,
+        ["rev-parse", "--verify", f"{target_branch}^{{commit}}"],
+        check=True,
+    ).stdout.strip()
+    if local_sha == canonical_sha:
+        raise UpdateProtectionError(
+            "Canonical protected branch has not advanced; update the connected backend first"
+        )
+
     ancestry = _run_git(
         git_cmd,
         cwd,
-        ["merge-base", "--is-ancestor", target_branch, remote_ref],
+        ["merge-base", "--is-ancestor", target_branch, canonical_sha],
         check=False,
     )
     if ancestry.returncode != 0:
@@ -1024,7 +1113,7 @@ def run_canonical_consumer_update(
         _run_git(
             git_cmd,
             cwd,
-            ["worktree", "add", "--detach", str(temp_worktree), remote_ref],
+            ["worktree", "add", "--detach", str(temp_worktree), canonical_sha],
             check=True,
         )
         worktree_created = True
@@ -1044,7 +1133,7 @@ def run_canonical_consumer_update(
                 f"{summary}"
             )
         _run_git(git_cmd, cwd, ["checkout", target_branch], check=True)
-        ff = _run_git(git_cmd, cwd, ["merge", "--ff-only", remote_ref], check=False)
+        ff = _run_git(git_cmd, cwd, ["merge", "--ff-only", canonical_sha], check=False)
         if ff.returncode != 0:
             detail = (ff.stderr or ff.stdout).strip()
             raise UpdateProtectionError(

@@ -10289,6 +10289,7 @@ def _resolve_protected_update_policy(args):
         config = load_config() or {}
         updates = config.get("updates", {}) if isinstance(config, dict) else {}
         raw_fleet = updates.get("protected_fleet") if isinstance(updates, dict) else None
+        health_urls = updates.get("health_urls", []) if isinstance(updates, dict) else []
         fleet_policy = parse_protected_fleet_policy(
             raw_fleet,
             protected_branch=(
@@ -10309,6 +10310,19 @@ def _resolve_protected_update_policy(args):
         print(
             "✗ Protected fleet role requires update-protection.yaml; "
             "refusing a raw update."
+        )
+        sys.exit(1)
+    if (
+        fleet_policy.role == "authority"
+        and not force_destructive
+        and not (
+            isinstance(health_urls, list)
+            and any(isinstance(url, str) and url.strip() for url in health_urls)
+        )
+    ):
+        print(
+            "✗ Protected fleet authority requires at least one updates.health_urls "
+            "endpoint; refusing an ungated canonical publish."
         )
         sys.exit(1)
     return protection_manifest, protected_update_requested, fleet_policy
@@ -10745,6 +10759,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
     protected_update_completed = False
     protected_result = None
     authority_expected_remote_sha = None
+    authority_candidate_sha = None
 
     # Fetch and pull
     try:
@@ -10767,7 +10782,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
         print("→ Fetching updates...")
         fetch_result = subprocess.run(
-            git_cmd + ["fetch", "origin", fetch_branch],
+            git_cmd + ["fetch", "origin", "--", fetch_branch],
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
@@ -10897,6 +10912,20 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 return
 
             _print_protected_update_summary(protected_result)
+            if fleet_policy.role == "authority":
+                candidate = subprocess.run(
+                    git_cmd
+                    + [
+                        "rev-parse",
+                        "--verify",
+                        f"{protected_result.branch}^{{commit}}",
+                    ],
+                    cwd=PROJECT_ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                authority_candidate_sha = candidate.stdout.strip()
             protected_update_completed = True
 
         if not protected_update_completed:
@@ -12176,6 +12205,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
             # --- Launchd services (macOS) ---
             if is_macos():
+                launchd_label = None
                 try:
                     from hermes_cli.gateway import (
                         launchd_restart,
@@ -12185,8 +12215,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
                     plist_path = get_launchd_plist_path()
                     if plist_path.exists():
+                        launchd_label = get_launchd_label()
                         check = subprocess.run(
-                            ["launchctl", "list", get_launchd_label()],
+                            ["launchctl", "list", launchd_label],
                             capture_output=True,
                             text=True,
                             timeout=5,
@@ -12194,12 +12225,16 @@ def _cmd_update_impl(args, gateway_mode: bool):
                         if check.returncode == 0:
                             try:
                                 launchd_restart()
-                                restarted_services.append(get_launchd_label())
+                                restarted_services.append(launchd_label)
                             except subprocess.CalledProcessError as e:
                                 stderr = (getattr(e, "stderr", "") or "").strip()
+                                failed_or_stale_units.append(launchd_label)
                                 print(f"  ⚠ Gateway restart failed: {stderr}")
-                except (FileNotFoundError, subprocess.TimeoutExpired, ImportError):
-                    pass
+                except (FileNotFoundError, subprocess.TimeoutExpired, ImportError) as exc:
+                    failed_or_stale_units.append(
+                        launchd_label or "macOS launchd gateway"
+                    )
+                    print(f"  ⚠ Gateway restart verification failed: {exc}")
 
             # --- Manual (non-service) gateways ---
             # Kill any remaining gateway processes not managed by a service.
@@ -12356,6 +12391,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
         except Exception as e:
             logger.debug("Gateway restart during update failed: %s", e)
+            if fleet_policy.role == "authority":
+                gateway_fleet_restart_incomplete = True
 
         _resume_windows_gateways_after_update(_windows_gateway_resume)
 
@@ -12407,19 +12444,33 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
         _verify_configured_update_health_urls()
 
-        if fleet_policy.role == "authority" and protected_result is not None:
-            from hermes_cli.update_protection import publish_canonical_authority
+        if gateway_fleet_restart_incomplete:
+            # Code update itself succeeded, but at least one gateway still
+            # runs pre-update modules. Never publish that mixed-runtime state.
+            sys.exit(1)
 
-            if not authority_expected_remote_sha:
-                raise RuntimeError("Canonical authority preflight did not record a remote lease")
-            published_sha = publish_canonical_authority(
-                PROJECT_ROOT,
-                remote=fleet_policy.remote,
-                canonical_branch=fleet_policy.branch,
-                expected_remote_sha=authority_expected_remote_sha,
-                git_cmd=git_cmd,
-                local_branch=protected_result.branch,
+        if fleet_policy.role == "authority" and protected_result is not None:
+            from hermes_cli.update_protection import (
+                UpdateProtectionError,
+                publish_canonical_authority,
             )
+
+            if not authority_expected_remote_sha or not authority_candidate_sha:
+                print("✗ Canonical authority did not record a verified publish candidate")
+                sys.exit(1)
+            try:
+                published_sha = publish_canonical_authority(
+                    PROJECT_ROOT,
+                    remote=fleet_policy.remote,
+                    canonical_branch=fleet_policy.branch,
+                    expected_remote_sha=authority_expected_remote_sha,
+                    candidate_sha=authority_candidate_sha,
+                    git_cmd=git_cmd,
+                    local_branch=protected_result.branch,
+                )
+            except UpdateProtectionError as exc:
+                print(f"✗ Canonical publish failed; verified authority source was retained: {exc}")
+                sys.exit(1)
             print(
                 f"  ✓ Published canonical protected update: "
                 f"{fleet_policy.remote}/{fleet_policy.branch} at {published_sha[:12]}"
@@ -12428,12 +12479,6 @@ def _cmd_update_impl(args, gateway_mode: bool):
         print()
         print("Tip: You can now select a provider and model:")
         print("  hermes model              # Select provider and model")
-
-        if gateway_fleet_restart_incomplete:
-            # Code update itself succeeded, but at least one gateway still
-            # runs pre-update modules — surface that as a failed update so
-            # automation / operators do not treat the fleet as healthy.
-            sys.exit(1)
 
     except subprocess.CalledProcessError as e:
         _handle_update_subprocess_failure(e, args, protected_result, git_cmd)
